@@ -1,0 +1,700 @@
+package com.tryliner.mobile
+
+import android.net.Uri
+import com.tryliner.mobile.core.model.*
+import com.tryliner.mobile.core.network.LinerApiClient
+import com.tryliner.mobile.core.network.LinerApiException
+import com.tryliner.mobile.core.storage.SearchHistoryEntity
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+
+sealed interface AppRoute {
+    data object Home : AppRoute
+    data object Library : AppRoute
+    data object LikedSongs : AppRoute
+    data class UserPlaylistDetail(val playlistId: String) : AppRoute
+    data class CatalogCollection(val id: String, val kind: String, val titleHint: String? = null, val coverHint: String? = null) : AppRoute
+    data class ArtistDetail(val artistId: String, val nameHint: String? = null, val coverHint: String? = null) : AppRoute
+    data object LocalTracks : AppRoute
+    data object CachedTracks : AppRoute
+    data object SavedOffline : AppRoute
+    data class Profile(val userRef: String) : AppRoute
+    data object Settings : AppRoute
+}
+
+data class HomeFeedState(
+    val loading: Boolean = false,
+    val loadedOnce: Boolean = false,
+    val dailyMixes: List<DailyMix> = emptyList(),
+    val popularAlbums: List<PopularAlbum> = emptyList(),
+    val listeningNow: List<PopularTrack> = emptyList(),
+    val recentlyPlayed: List<HistoryItem> = emptyList(),
+    val popularAllTime: List<PopularTrack> = emptyList(),
+    val mostSaved: List<MostSavedItem> = emptyList(),
+    val waveStyles: List<WaveStyle> = emptyList(),
+    val error: String? = null,
+)
+
+data class LibraryState(
+    val loading: Boolean = false,
+    val playlists: List<UserPlaylist> = emptyList(),
+    val likedTracks: List<Track> = emptyList(),
+    val likedIds: Set<String> = emptySet(),
+    val savedAlbums: List<SavedCollection> = emptyList(),
+    val savedPlaylists: List<SavedCollection> = emptyList(),
+    val savedArtists: List<SavedArtist> = emptyList(),
+)
+
+data class SearchState(
+    val open: Boolean = false,
+    val query: String = "",
+    val filter: SearchFilter = SearchFilter.ALL,
+    val loading: Boolean = false,
+    val results: List<SearchResultItem> = emptyList(),
+    val history: List<SearchHistoryRecord> = emptyList(),
+)
+
+data class SocialState(
+    val friends: List<Friend> = emptyList(),
+    val incomingRequests: List<FriendRequest> = emptyList(),
+    val outgoingRequests: List<FriendRequest> = emptyList(),
+    val notifications: List<NotificationItem> = emptyList(),
+    val unreadNotifications: Int = 0,
+    val sessions: List<AccountSession> = emptyList(),
+    val connections: List<AccountConnection> = emptyList(),
+    val hiddenItems: List<HiddenItem> = emptyList(),
+)
+
+data class ToastMessage(
+    val id: Long = System.nanoTime(),
+    val text: String,
+    val isError: Boolean = false,
+)
+
+/**
+ * Coordinates all application-level flows, navigation backstack, Library/Home/Search/Social/Settings
+ * state, and deep links (`liner://`).
+ */
+class LinerAppController(
+    val container: AppContainer,
+) {
+    private val scope = container.appScope
+    private val endpoints = container.endpoints
+    private val catalog = container.catalogService
+    private val db = container.database
+    private val json = LinerApiClient.DefaultJson
+
+    private val _backStack = MutableStateFlow<List<AppRoute>>(listOf(AppRoute.Home))
+    val backStack: StateFlow<List<AppRoute>> = _backStack.asStateFlow()
+    val currentRoute: StateFlow<AppRoute> = _backStack.map { it.lastOrNull() ?: AppRoute.Home }
+        .stateIn(scope, SharingStarted.Eagerly, AppRoute.Home)
+
+    private val _fullscreenPlayerOpen = MutableStateFlow(false)
+    val fullscreenPlayerOpen: StateFlow<Boolean> = _fullscreenPlayerOpen.asStateFlow()
+
+    private val _queueSheetOpen = MutableStateFlow(false)
+    val queueSheetOpen: StateFlow<Boolean> = _queueSheetOpen.asStateFlow()
+
+    private val _friendsModalOpen = MutableStateFlow(false)
+    val friendsModalOpen: StateFlow<Boolean> = _friendsModalOpen.asStateFlow()
+
+    private val _notificationsOpen = MutableStateFlow(false)
+    val notificationsOpen: StateFlow<Boolean> = _notificationsOpen.asStateFlow()
+
+    private val _addToPlaylistTrack = MutableStateFlow<Track?>(null)
+    val addToPlaylistTrack: StateFlow<Track?> = _addToPlaylistTrack.asStateFlow()
+
+    private val _createPlaylistOpen = MutableStateFlow(false)
+    val createPlaylistOpen: StateFlow<Boolean> = _createPlaylistOpen.asStateFlow()
+
+    private val _importModalOpen = MutableStateFlow(false)
+    val importModalOpen: StateFlow<Boolean> = _importModalOpen.asStateFlow()
+
+    private val _home = MutableStateFlow(HomeFeedState())
+    val home: StateFlow<HomeFeedState> = _home.asStateFlow()
+
+    private val _library = MutableStateFlow(LibraryState())
+    val library: StateFlow<LibraryState> = _library.asStateFlow()
+
+    private val _search = MutableStateFlow(SearchState())
+    val search: StateFlow<SearchState> = _search.asStateFlow()
+
+    private val _social = MutableStateFlow(SocialState())
+    val social: StateFlow<SocialState> = _social.asStateFlow()
+
+    private val _toast = MutableStateFlow<ToastMessage?>(null)
+    val toast: StateFlow<ToastMessage?> = _toast.asStateFlow()
+
+    private val _storageUsage = MutableStateFlow(StorageUsageBreakdown())
+    val storageUsage: StateFlow<StorageUsageBreakdown> = _storageUsage.asStateFlow()
+
+    val localTracks: StateFlow<List<Track>> = container.localLibrary.observeLocalTracks()
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    val cachedTracks: StateFlow<List<Track>> = db.audioCacheDao().observeAll()
+        .map { entries ->
+            val meta = db.trackMetadataDao().getByIds(entries.map { it.trackId }).associateBy { it.id }
+            entries.mapNotNull { entry ->
+                meta[entry.trackId]?.trackJson?.let { raw ->
+                    runCatching { json.decodeFromString<Track>(raw) }.getOrNull()
+                }
+            }
+        }
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    val savedOfflineTracks: StateFlow<List<Track>> = db.savedOfflineDao().observeAll()
+        .map { entries ->
+            entries.mapNotNull { e ->
+                runCatching { json.decodeFromString<Track>(e.trackJson) }.getOrNull()
+            }
+        }
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    private var searchJob: Job? = null
+    private var toastJob: Job? = null
+
+    init {
+        scope.launch {
+            db.searchHistoryDao().observeRecent().collect { rows ->
+                _search.update { st ->
+                    st.copy(
+                        history = rows.map {
+                            SearchHistoryRecord(it.id, it.type, it.title, it.subtitle, it.coverUrl, it.explicit, it.durationMs, it.timestampMs)
+                        },
+                    )
+                }
+            }
+        }
+
+        scope.launch {
+            container.realtimeClient.notifications.collect { (notif, unread) ->
+                _social.update { st ->
+                    st.copy(
+                        notifications = listOf(notif) + st.notifications.filterNot { it.id == notif.id },
+                        unreadNotifications = unread,
+                    )
+                }
+                val text = when (notif.kind) {
+                    "friend_request" -> "${notif.actor.label} sent you a friend request"
+                    "friend_accepted" -> "${notif.actor.label} accepted your friend request"
+                    else -> "New notification from ${notif.actor.label}"
+                }
+                showToast(text)
+            }
+        }
+
+        scope.launch {
+            container.apiClient.session.collect { session ->
+                if (session != null) {
+                    container.apiClient.refreshEdgeKey()
+                    container.realtimeClient.connect()
+                    refreshHome()
+                    refreshLibrary()
+                    refreshSocial()
+                } else {
+                    container.realtimeClient.disconnect()
+                    _home.value = HomeFeedState()
+                    _library.value = LibraryState()
+                    _social.value = SocialState()
+                }
+            }
+        }
+    }
+
+    // ---- Navigation ----
+
+    fun navigate(route: AppRoute) {
+        _search.update { it.copy(open = false) }
+        _fullscreenPlayerOpen.value = false
+        _backStack.update { stack ->
+            if (stack.lastOrNull() == route) stack else stack + route
+        }
+    }
+
+    fun selectRootTab(route: AppRoute) {
+        _search.update { it.copy(open = false) }
+        _fullscreenPlayerOpen.value = false
+        _backStack.value = listOf(route)
+    }
+
+    fun navigateBack(): Boolean {
+        if (_fullscreenPlayerOpen.value) {
+            _fullscreenPlayerOpen.value = false
+            return true
+        }
+        if (_search.value.open) {
+            closeSearch()
+            return true
+        }
+        if (_queueSheetOpen.value) {
+            _queueSheetOpen.value = false
+            return true
+        }
+        if (_friendsModalOpen.value) {
+            _friendsModalOpen.value = false
+            return true
+        }
+        if (_notificationsOpen.value) {
+            _notificationsOpen.value = false
+            return true
+        }
+        val stack = _backStack.value
+        if (stack.size > 1) {
+            _backStack.value = stack.dropLast(1)
+            return true
+        }
+        return false
+    }
+
+    fun openFullscreenPlayer() {
+        if (container.playerEngine.state.value.currentTrack != null) {
+            _queueSheetOpen.value = false
+            _search.update { it.copy(open = false) }
+            _fullscreenPlayerOpen.value = true
+        }
+    }
+
+    fun closeFullscreenPlayer() {
+        _fullscreenPlayerOpen.value = false
+    }
+
+    fun toggleQueueSheet() {
+        _queueSheetOpen.update { !it }
+    }
+
+    fun setQueueSheetOpen(open: Boolean) {
+        _queueSheetOpen.value = open
+    }
+
+    fun setFriendsModalOpen(open: Boolean) {
+        _friendsModalOpen.value = open
+        if (open) refreshSocial()
+    }
+
+    fun setNotificationsOpen(open: Boolean) {
+        _notificationsOpen.value = open
+        if (open) refreshSocial()
+    }
+
+    fun openAddToPlaylist(track: Track) {
+        _addToPlaylistTrack.value = track
+    }
+
+    fun dismissAddToPlaylist() {
+        _addToPlaylistTrack.value = null
+    }
+
+    fun setCreatePlaylistOpen(open: Boolean) {
+        _createPlaylistOpen.value = open
+    }
+
+    fun setImportModalOpen(open: Boolean) {
+        _importModalOpen.value = open
+    }
+
+    fun handleDeepLink(uri: Uri) {
+        val host = uri.host.orEmpty()
+        val pathSegs = uri.pathSegments.orEmpty()
+        when (host) {
+            "playlist" -> pathSegs.firstOrNull()?.let { navigate(AppRoute.UserPlaylistDetail(it)) }
+            "artist" -> pathSegs.firstOrNull()?.let { navigate(AppRoute.ArtistDetail(it)) }
+            "album", "collection" -> pathSegs.firstOrNull()?.let { navigate(AppRoute.CatalogCollection(it, "album")) }
+            "profile", "u" -> pathSegs.firstOrNull()?.let { navigate(AppRoute.Profile(it)) }
+            "track" -> pathSegs.firstOrNull()?.let { tid ->
+                scope.launch {
+                    val track = runCatching { container.ytMusic.getTrack(tid) }.getOrNull()
+                    if (track != null) container.playerEngine.playTrack(track)
+                }
+            }
+        }
+    }
+
+    // ---- Toasts ----
+
+    fun showToast(text: String, isError: Boolean = false) {
+        toastJob?.cancel()
+        _toast.value = ToastMessage(text = text, isError = isError)
+        toastJob = scope.launch {
+            delay(3_200L)
+            _toast.value = null
+        }
+    }
+
+    // ---- Home Feed ----
+
+    fun refreshHome() {
+        scope.launch {
+            _home.update { it.copy(loading = true, error = null) }
+            try {
+                coroutineScope {
+                    val mixesDef = async {
+                        runCatching {
+                            val res = endpoints.getDailyMixes()
+                            val allTracks = catalog.hydrateTracks(res.items.flatMap { it.tracks })
+                            var cursor = 0
+                            res.items.map { mix ->
+                                val slice = allTracks.subList(cursor, (cursor + mix.tracks.size).coerceAtMost(allTracks.size))
+                                cursor += mix.tracks.size
+                                mix.copy(tracks = slice)
+                            }
+                        }.getOrDefault(emptyList())
+                    }
+                    val albumsDef = async { runCatching { endpoints.getPopularAlbums("7d", 20).items }.getOrDefault(emptyList()) }
+                    val nowDef = async { runCatching { endpoints.getPopularTracks("24h", 20).items }.getOrDefault(emptyList()) }
+                    val recentDef = async { runCatching { endpoints.getHistory(limit = 20).items }.getOrDefault(emptyList()) }
+                    val allTimeDef = async { runCatching { endpoints.getPopularTracks("all", 20).items }.getOrDefault(emptyList()) }
+                    val savedDef = async { runCatching { endpoints.getMostSaved("all", 20).items }.getOrDefault(emptyList()) }
+                    val waveDef = async { runCatching { endpoints.getWaveStyles() }.getOrDefault(emptyList()) }
+
+                    _home.value = HomeFeedState(
+                        loading = false,
+                        loadedOnce = true,
+                        dailyMixes = mixesDef.await(),
+                        popularAlbums = albumsDef.await(),
+                        listeningNow = nowDef.await(),
+                        recentlyPlayed = recentDef.await().distinctBy { it.track.id },
+                        popularAllTime = allTimeDef.await(),
+                        mostSaved = savedDef.await(),
+                        waveStyles = waveDef.await(),
+                    )
+                }
+            } catch (e: Exception) {
+                _home.update { it.copy(loading = false, loadedOnce = true, error = e.message) }
+            }
+        }
+    }
+
+    // ---- Library & Likes ----
+
+    fun refreshLibrary() {
+        scope.launch {
+            _library.update { it.copy(loading = true) }
+            coroutineScope {
+                val plDef = async { runCatching { endpoints.listPlaylists().items }.getOrDefault(emptyList()) }
+                val likesDef = async {
+                    runCatching {
+                        val all = mutableListOf<Track>()
+                        var cursor: String? = null
+                        repeat(5) {
+                            val page = endpoints.listLikedTracks(100, cursor)
+                            all.addAll(page.items.map { it.track })
+                            cursor = page.nextCursor
+                            if (cursor == null) return@repeat
+                        }
+                        all
+                    }.getOrDefault(emptyList())
+                }
+                val albumsDef = async { runCatching { endpoints.listSavedAlbums().items }.getOrDefault(emptyList()) }
+                val savedPlDef = async { runCatching { endpoints.listSavedPlaylists().items }.getOrDefault(emptyList()) }
+                val artistsDef = async { runCatching { endpoints.listSavedArtists().items }.getOrDefault(emptyList()) }
+
+                val likes = likesDef.await()
+                _library.value = LibraryState(
+                    loading = false,
+                    playlists = plDef.await(),
+                    likedTracks = likes,
+                    likedIds = likes.map { it.id }.toSet(),
+                    savedAlbums = albumsDef.await(),
+                    savedPlaylists = savedPlDef.await(),
+                    savedArtists = artistsDef.await(),
+                )
+            }
+        }
+    }
+
+    fun isTrackLiked(trackId: String?): Boolean = trackId != null && trackId in _library.value.likedIds
+
+    fun toggleLike(track: Track) {
+        if (track.isLocal) {
+            showToast("Local tracks stay on this device")
+            return
+        }
+        val wasLiked = track.id in _library.value.likedIds
+        _library.update { st ->
+            if (wasLiked) {
+                st.copy(
+                    likedIds = st.likedIds - track.id,
+                    likedTracks = st.likedTracks.filterNot { it.id == track.id },
+                )
+            } else {
+                st.copy(
+                    likedIds = st.likedIds + track.id,
+                    likedTracks = listOf(track) + st.likedTracks.filterNot { it.id == track.id },
+                )
+            }
+        }
+        scope.launch {
+            try {
+                if (wasLiked) endpoints.unlikeTrack(track.id) else endpoints.likeTrack(track.id)
+            } catch (e: Exception) {
+                showToast(e.message ?: "Failed to update like", isError = true)
+                refreshLibrary()
+            }
+        }
+    }
+
+    fun createPlaylist(title: String, description: String?, isPublic: Boolean, onCreated: (UserPlaylist) -> Unit = {}) {
+        scope.launch {
+            try {
+                val created = endpoints.createPlaylist(title, description, isPublic)
+                _library.update { it.copy(playlists = listOf(created) + it.playlists) }
+                _createPlaylistOpen.value = false
+                showToast("Created \"${created.title}\"")
+                onCreated(created)
+            } catch (e: Exception) {
+                showToast(e.message ?: "Could not create playlist", isError = true)
+            }
+        }
+    }
+
+    fun addTrackToPlaylist(playlist: UserPlaylist, track: Track) {
+        scope.launch {
+            try {
+                val res = endpoints.addPlaylistTracks(playlist.id, listOf(track.id))
+                _library.update { st ->
+                    st.copy(playlists = st.playlists.map { if (it.id == playlist.id) res.playlist else it })
+                }
+                _addToPlaylistTrack.value = null
+                val msg = if (res.duplicates > 0) "Already in \"${playlist.title}\"" else "Added to \"${playlist.title}\""
+                showToast(msg)
+            } catch (e: Exception) {
+                showToast(e.message ?: "Could not add track", isError = true)
+            }
+        }
+    }
+
+    fun deletePlaylist(playlistId: String) {
+        scope.launch {
+            try {
+                endpoints.deletePlaylist(playlistId)
+                _library.update { st -> st.copy(playlists = st.playlists.filterNot { it.id == playlistId }) }
+                showToast("Playlist deleted")
+                navigateBack()
+            } catch (e: Exception) {
+                showToast(e.message ?: "Delete failed", isError = true)
+            }
+        }
+    }
+
+    fun toggleSaveCollection(kind: String, id: String, currentlySaved: Boolean) {
+        scope.launch {
+            try {
+                if (currentlySaved) endpoints.removeCollection(kind, id) else endpoints.saveCollection(kind, id)
+                refreshLibrary()
+                showToast(if (currentlySaved) "Removed from library" else "Saved to library")
+            } catch (e: Exception) {
+                showToast(e.message ?: "Update failed", isError = true)
+            }
+        }
+    }
+
+    fun downloadTrackOffline(track: Track) {
+        scope.launch {
+            showToast("Saving \"${track.title}\" offline...")
+            val ok = runCatching {
+                val resolved = container.streamResolver.resolve(track)
+                container.audioDiskCache.saveTrackOffline(track, resolved.uri, resolved.mimeType)
+            }.getOrDefault(false)
+            showToast(if (ok) "Saved offline" else "Offline save failed", isError = !ok)
+            refreshStorageUsage()
+        }
+    }
+
+    fun importLocalFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        scope.launch {
+            val count = container.localLibrary.importAudioUris(uris)
+            showToast(if (count > 0) "Imported $count local track(s)" else "No new tracks imported")
+            refreshStorageUsage()
+        }
+    }
+
+    // ---- Search ----
+
+    fun openSearch() {
+        _search.update { it.copy(open = true) }
+    }
+
+    fun closeSearch() {
+        _search.update { it.copy(open = false) }
+    }
+
+    fun updateSearchQuery(query: String) {
+        _search.update { it.copy(query = query) }
+        triggerDebouncedSearch()
+    }
+
+    fun updateSearchFilter(filter: SearchFilter) {
+        _search.update { it.copy(filter = filter) }
+        triggerDebouncedSearch(immediate = true)
+    }
+
+    private fun triggerDebouncedSearch(immediate: Boolean = false) {
+        searchJob?.cancel()
+        val q = _search.value.query.trim()
+        if (q.length < 2) {
+            _search.update { it.copy(results = emptyList(), loading = false) }
+            return
+        }
+        searchJob = scope.launch {
+            if (!immediate) delay(300L)
+            _search.update { it.copy(loading = true) }
+            val items = runCatching { catalog.search(q, _search.value.filter) }.getOrDefault(emptyList())
+            _search.update { it.copy(results = items, loading = false) }
+        }
+    }
+
+    fun recordSearchSelection(item: SearchResultItem) {
+        scope.launch {
+            val entity = when (item) {
+                is SearchResultItem.TrackHit -> SearchHistoryEntity(
+                    id = item.track.id,
+                    type = "track",
+                    title = item.track.title,
+                    subtitle = item.track.artistLine,
+                    coverUrl = item.track.coverUrl,
+                    explicit = item.track.explicit == true,
+                    durationMs = item.track.durationMs,
+                    timestampMs = System.currentTimeMillis(),
+                )
+                is SearchResultItem.ArtistHit -> SearchHistoryEntity(
+                    id = item.id,
+                    type = "artist",
+                    title = item.name,
+                    subtitle = item.subtitle ?: "Artist",
+                    coverUrl = item.cover?.url.orEmpty(),
+                    explicit = false,
+                    durationMs = null,
+                    timestampMs = System.currentTimeMillis(),
+                )
+                is SearchResultItem.AlbumHit -> SearchHistoryEntity(
+                    id = item.id,
+                    type = "album",
+                    title = item.title,
+                    subtitle = item.artists.joinToString(", ") { it.name },
+                    coverUrl = item.cover?.url.orEmpty(),
+                    explicit = false,
+                    durationMs = null,
+                    timestampMs = System.currentTimeMillis(),
+                )
+                is SearchResultItem.PlaylistHit -> SearchHistoryEntity(
+                    id = item.id,
+                    type = if (item.isUserPlaylist) "user_playlist" else "playlist",
+                    title = item.title,
+                    subtitle = item.author ?: "Playlist",
+                    coverUrl = item.cover?.url.orEmpty(),
+                    explicit = false,
+                    durationMs = null,
+                    timestampMs = System.currentTimeMillis(),
+                )
+                is SearchResultItem.ProfileHit -> SearchHistoryEntity(
+                    id = item.profile.id,
+                    type = "profile",
+                    title = item.profile.displayName ?: item.profile.username.orEmpty(),
+                    subtitle = item.profile.username?.let { "@$it" }.orEmpty(),
+                    coverUrl = item.profile.avatarUrl.orEmpty(),
+                    explicit = false,
+                    durationMs = null,
+                    timestampMs = System.currentTimeMillis(),
+                )
+            }
+            db.searchHistoryDao().upsert(entity)
+        }
+    }
+
+    fun removeSearchHistoryItem(id: String) {
+        scope.launch { db.searchHistoryDao().delete(id) }
+    }
+
+    fun clearSearchHistory() {
+        scope.launch { db.searchHistoryDao().deleteAll() }
+    }
+
+    // ---- Social, Friends, Notifications, Account ----
+
+    fun refreshSocial() {
+        scope.launch {
+            coroutineScope {
+                val fDef = async { runCatching { endpoints.listFriends().items }.getOrDefault(emptyList()) }
+                val inDef = async { runCatching { endpoints.listFriendRequests("incoming").items }.getOrDefault(emptyList()) }
+                val outDef = async { runCatching { endpoints.listFriendRequests("outgoing").items }.getOrDefault(emptyList()) }
+                val nDef = async { runCatching { endpoints.listNotifications() }.getOrNull() }
+                val sDef = async { runCatching { endpoints.fetchAccountSessions().items }.getOrDefault(emptyList()) }
+                val cDef = async { runCatching { endpoints.fetchConnections().items }.getOrDefault(emptyList()) }
+                val hDef = async { runCatching { endpoints.listHidden() }.getOrDefault(emptyList()) }
+
+                val friends = fDef.await()
+                val notifPage = nDef.await()
+                _social.value = SocialState(
+                    friends = friends,
+                    incomingRequests = inDef.await(),
+                    outgoingRequests = outDef.await(),
+                    notifications = notifPage?.items.orEmpty(),
+                    unreadNotifications = notifPage?.unreadCount ?: 0,
+                    sessions = sDef.await(),
+                    connections = cDef.await(),
+                    hiddenItems = hDef.await(),
+                )
+                friends.forEach { container.realtimeClient.watchUser(it.user.id) }
+            }
+        }
+    }
+
+    fun acceptFriendRequest(userId: String) {
+        scope.launch {
+            runCatching { endpoints.acceptFriendRequest(userId) }
+                .onSuccess { showToast("Friend request accepted"); refreshSocial() }
+                .onFailure { showToast(it.message ?: "Failed", isError = true) }
+        }
+    }
+
+    fun sendFriendRequest(userId: String) {
+        scope.launch {
+            runCatching { endpoints.sendFriendRequest(userId) }
+                .onSuccess { showToast("Friend request sent"); refreshSocial() }
+                .onFailure { showToast(it.message ?: "Failed", isError = true) }
+        }
+    }
+
+    fun removeFriend(userId: String) {
+        scope.launch {
+            runCatching { endpoints.removeFriend(userId) }
+                .onSuccess { showToast("Friend removed"); refreshSocial() }
+                .onFailure { showToast(it.message ?: "Failed", isError = true) }
+        }
+    }
+
+    fun markAllNotificationsRead() {
+        scope.launch {
+            runCatching { endpoints.markAllNotificationsRead() }
+            _social.update { it.copy(unreadNotifications = 0) }
+        }
+    }
+
+    fun refreshStorageUsage() {
+        scope.launch {
+            _storageUsage.value = container.audioDiskCache.computeUsage()
+        }
+    }
+
+    fun clearCache(audio: Boolean, covers: Boolean, lyrics: Boolean, metadata: Boolean) {
+        scope.launch {
+            container.audioDiskCache.clearCategories(audio, covers, lyrics, metadata)
+            refreshStorageUsage()
+            showToast("Selected caches cleared")
+        }
+    }
+
+    fun signOut() {
+        scope.launch {
+            container.playerEngine.pause()
+            container.apiClient.clearSessionAndLogout()
+            _backStack.value = listOf(AppRoute.Home)
+            _fullscreenPlayerOpen.value = false
+        }
+    }
+}
