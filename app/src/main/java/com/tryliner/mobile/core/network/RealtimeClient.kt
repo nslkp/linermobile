@@ -100,8 +100,11 @@ class RealtimeClient(
                 .replaceFirst("http://", "ws://")
                 .trimEnd('/') + WS_PATH
 
-            val reqBuilder = Request.Builder().url(wsUrl)
+            val reqBuilder = Request.Builder()
+                .url(wsUrl)
+                .header("User-Agent", LinerApiClient.DESKTOP_USER_AGENT)
             apiClient.heldEdgeKey?.let { reqBuilder.header("x-liner-edge", it) }
+            apiClient.edgeClearanceCookie?.let { reqBuilder.header("Cookie", "cf_clearance=$it") }
 
             webSocket?.cancel()
             webSocket = apiClient.okHttpClient.newWebSocket(
@@ -137,7 +140,7 @@ class RealtimeClient(
                 "payload",
                 buildJsonObject {
                     put("token", token)
-                    put("platform", "android")
+                    put("platform", "desktop")
                     put("clientVersion", apiClient.appVersion)
                 },
             )

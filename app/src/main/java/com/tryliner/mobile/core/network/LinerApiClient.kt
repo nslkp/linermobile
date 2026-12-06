@@ -310,11 +310,13 @@ class LinerApiClient(
             return Request.Builder()
                 .url(baseUrl.trimEnd('/') + path)
                 .get()
+                .header("User-Agent", DESKTOP_USER_AGENT)
                 .header("X-Api-Version", "2")
                 .header("X-Liner-Platform", "desktop")
                 .header("X-Liner-Version", appVersion.take(32))
-                .header("X-Liner-OS", "android")
+                .header("X-Liner-OS", DESKTOP_OS_HEADER)
                 .header("Accept", "application/json, text/event-stream")
+                .header("Accept-Language", "en-US,en;q=0.9")
                 .apply {
                     heldEdgeKey?.let { header("x-liner-edge", it) }
                     edgeClearanceCookie?.let { header("Cookie", "cf_clearance=$it") }
@@ -396,10 +398,13 @@ class LinerApiClient(
         val requestBody = body?.toRequestBody(JSON_MEDIA_TYPE)
         reqBuilder.method(method.uppercase(), requestBody)
 
+        reqBuilder.header("User-Agent", DESKTOP_USER_AGENT)
         reqBuilder.header("X-Api-Version", "2")
         reqBuilder.header("X-Liner-Platform", "desktop")
         reqBuilder.header("X-Liner-Version", appVersion.take(32))
-        reqBuilder.header("X-Liner-OS", "android")
+        reqBuilder.header("X-Liner-OS", DESKTOP_OS_HEADER)
+        reqBuilder.header("Accept", "application/json, */*")
+        reqBuilder.header("Accept-Language", "en-US,en;q=0.9")
         heldEdgeKey?.let { reqBuilder.header("x-liner-edge", it) }
         edgeClearanceCookie?.let { reqBuilder.header("Cookie", "cf_clearance=$it") }
         if (body != null) {
@@ -483,6 +488,9 @@ class LinerApiClient(
     companion object {
         const val DEFAULT_PRIMARY_API = "https://api.tryliner.fun"
         const val DEFAULT_TIMEOUT_MS = 15_000L
+        const val DESKTOP_OS_HEADER = "windows"
+        const val DESKTOP_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Liner/2.2.0 Chrome/134.0.0.0 Electron/44.9.3 Safari/537.36"
         private const val REFRESH_ATTEMPTS = 2
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val WRITE_METHODS = setOf("POST", "PUT", "PATCH")

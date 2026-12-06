@@ -2,10 +2,18 @@ package com.tryliner.mobile.core.network
 
 import com.tryliner.mobile.core.crypto.ProofOfWorkSolver
 import com.tryliner.mobile.core.model.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URLEncoder
 
 /**
@@ -130,6 +138,50 @@ class LinerEndpoints(
         return attempt
     }
 
+    suspend fun connectProviderSignIn(
+        attemptId: String,
+        secret: String,
+        password: String? = null,
+        takeOver: Boolean? = null,
+    ): AuthTokens {
+        val res = client.executeRequest(
+            method = "POST",
+            path = "/v1/auth/oauth/attempts/${enc(attemptId)}/connection",
+            body = json.encodeToString(
+                ConnectProviderSignInBody(
+                    secret = secret,
+                    password = password,
+                    takeOver = takeOver,
+                ),
+            ),
+            allowRefresh = false,
+        )
+        val tokens = json.decodeFromString<AuthTokens>(res.body)
+        client.setSession(tokens)
+        return tokens
+    }
+
+    suspend fun finishProviderSignUp(
+        attemptId: String,
+        secret: String,
+        email: String,
+    ): AuthTokens {
+        val res = client.executeRequest(
+            method = "POST",
+            path = "/v1/auth/oauth/attempts/${enc(attemptId)}/account",
+            body = json.encodeToString(
+                FinishProviderSignUpBody(
+                    secret = secret,
+                    email = email.trim(),
+                ),
+            ),
+            allowRefresh = false,
+        )
+        val tokens = json.decodeFromString<AuthTokens>(res.body)
+        client.setSession(tokens)
+        return tokens
+    }
+
     // ---- Account ----
 
     suspend fun fetchAccountSessions(): AccountSessionsAnswer {
@@ -187,6 +239,14 @@ class LinerEndpoints(
 
     suspend fun disconnectAccount(provider: String) {
         client.executeRequest("DELETE", "/v1/me/connections/${enc(provider)}")
+    }
+
+    suspend fun deleteAccount(password: String? = null, confirmation: String? = null) {
+        client.executeRequest(
+            "DELETE",
+            "/v1/me",
+            json.encodeToString(DeleteAccountBody(password = password, confirmation = confirmation)),
+        )
     }
 
     // ---- Library ----
@@ -346,12 +406,80 @@ class LinerEndpoints(
         beforeItemId: String?,
         revision: Int,
     ): UserPlaylist {
+        val payload = buildJsonObject {
+            if (beforeItemId != null) put("beforeItemId", beforeItemId) else put("beforeItemId", JsonNull)
+            put("revision", revision)
+        }
         val res = client.executeRequest(
             "POST",
             "/v1/playlists/${enc(playlistId)}/items/${enc(itemId)}/move",
-            json.encodeToString(MoveItemBody(beforeItemId, revision)),
+            payload.toString(),
         )
         return json.decodeFromString(res.body)
+    }
+
+    suspend fun createPlaylistCoverUpload(
+        playlistId: String,
+        contentType: String,
+        size: Long,
+    ): MediaUpload {
+        val res = client.executeRequest(
+            "POST",
+            "/v1/playlists/${enc(playlistId)}/cover/uploads",
+            json.encodeToString(MediaUploadRequestBody(contentType = contentType, size = size)),
+        )
+        return json.decodeFromString(res.body)
+    }
+
+    suspend fun finishPlaylistCover(playlistId: String, uploadId: String): UserPlaylist {
+        val res = client.executeRequest(
+            "PUT",
+            "/v1/playlists/${enc(playlistId)}/cover",
+            json.encodeToString(FinishUploadBody(uploadId = uploadId)),
+        )
+        return json.decodeFromString(res.body)
+    }
+
+    suspend fun removePlaylistCover(playlistId: String): UserPlaylist {
+        val res = client.executeRequest(
+            "DELETE",
+            "/v1/playlists/${enc(playlistId)}/cover",
+        )
+        return json.decodeFromString(res.body)
+    }
+
+    suspend fun uploadBinaryToPresignedUrl(
+        upload: MediaUpload,
+        bytes: ByteArray,
+        fallbackContentType: String = "image/webp",
+    ) = withContext(Dispatchers.IO) {
+        val contentType = upload.headers["content-type"]
+            ?: upload.headers["Content-Type"]
+            ?: fallbackContentType
+        val req = Request.Builder()
+            .url(upload.url)
+            .method(upload.method.ifBlank { "PUT" }, bytes.toRequestBody(contentType.toMediaType()))
+            .header("Content-Type", contentType)
+            .build()
+        client.okHttpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw LinerApiException(
+                    statusCode = resp.code,
+                    message = "Upload failed (HTTP ${resp.code})",
+                    code = "UPLOAD_FAILED",
+                )
+            }
+        }
+    }
+
+    suspend fun uploadPlaylistCover(
+        playlistId: String,
+        bytes: ByteArray,
+        contentType: String = "image/webp",
+    ): UserPlaylist {
+        val upload = createPlaylistCoverUpload(playlistId, contentType, bytes.size.toLong())
+        uploadBinaryToPresignedUrl(upload, bytes, contentType)
+        return finishPlaylistCover(playlistId, upload.uploadId)
     }
 
     suspend fun searchPublicPlaylists(query: String, limit: Int = 20): PublicPlaylistSearchResult {
@@ -512,6 +640,44 @@ class LinerEndpoints(
         client.executeRequest("PATCH", "/v1/me/profile", json.encodeToString(input))
     }
 
+    suspend fun createMediaUpload(
+        kind: String = "avatar",
+        contentType: String,
+        size: Long,
+    ): MediaUpload {
+        val res = client.executeRequest(
+            "POST",
+            "/v1/me/media/${enc(kind)}/uploads",
+            json.encodeToString(MediaUploadRequestBody(contentType = contentType, size = size)),
+        )
+        return json.decodeFromString(res.body)
+    }
+
+    suspend fun finishMediaUpload(
+        kind: String = "avatar",
+        uploadId: String,
+    ): MediaImage {
+        val res = client.executeRequest(
+            "PUT",
+            "/v1/me/media/${enc(kind)}",
+            json.encodeToString(FinishUploadBody(uploadId = uploadId)),
+        )
+        return json.decodeFromString(res.body)
+    }
+
+    suspend fun removeMedia(kind: String = "avatar") {
+        client.executeRequest("DELETE", "/v1/me/media/${enc(kind)}")
+    }
+
+    suspend fun uploadProfileAvatar(
+        bytes: ByteArray,
+        contentType: String = "image/webp",
+    ): MediaImage {
+        val upload = createMediaUpload("avatar", contentType, bytes.size.toLong())
+        uploadBinaryToPresignedUrl(upload, bytes, contentType)
+        return finishMediaUpload("avatar", upload.uploadId)
+    }
+
     suspend fun listFriends(cursor: String? = null, limit: Int = 50): FriendsPage {
         val q = buildQuery("cursor" to cursor, "limit" to limit.toString())
         val res = client.executeRequest("GET", "/v1/me/friends$q")
@@ -548,6 +714,10 @@ class LinerEndpoints(
 
     suspend fun markAllNotificationsRead() {
         client.executeRequest("PATCH", "/v1/me/notifications", """{"read":true}""")
+    }
+
+    suspend fun markNotificationRead(id: String) {
+        client.executeRequest("PATCH", "/v1/me/notifications/${enc(id)}", """{"read":true}""")
     }
 
     suspend fun dismissNotification(id: String) {
@@ -608,19 +778,33 @@ class LinerEndpoints(
     @Serializable private data class RecoveryRequest(val email: String, val pow: PowSolution? = null)
     @Serializable private data class SecretHashBody(val secretHash: String)
     @Serializable private data class SecretBody(val secret: String)
+    @Serializable private data class ConnectProviderSignInBody(
+        val secret: String,
+        val password: String? = null,
+        val takeOver: Boolean? = null,
+    )
+    @Serializable private data class FinishProviderSignUpBody(
+        val secret: String,
+        val email: String,
+    )
     @Serializable private data class ChangePasswordBody(
         val currentPassword: String?,
         val newPassword: String,
-        val signOutOtherSessions: Boolean = false,
+        val signOutOtherSessions: Boolean,
     )
     @Serializable private data class ChangeEmailBody(val email: String, val password: String?)
     @Serializable private data class ChangeUsernameBody(val username: String)
+    @Serializable private data class DeleteAccountBody(
+        val password: String? = null,
+        val confirmation: String? = null,
+    )
     @Serializable private data class WaveBatchIdBody(val waveBatchId: String)
     @Serializable private data class CreatePlaylistBody(val title: String, val description: String? = null)
     @Serializable private data class UpdatePlaylistBody(val title: String?, val description: String?)
     @Serializable private data class VisibilityBody(val public: Boolean)
     @Serializable private data class AddPlaylistItemsBody(val trackIds: List<String>)
-    @Serializable private data class MoveItemBody(val beforeItemId: String?, val revision: Int)
+    @Serializable private data class MediaUploadRequestBody(val contentType: String, val size: Long)
+    @Serializable private data class FinishUploadBody(val uploadId: String)
     @Serializable private data class LyricsReportBody(
         val reasons: List<String>,
         val provider: String? = null,

@@ -18,13 +18,61 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.serialization.encodeToString
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 class AppContainer(val context: Context) {
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    private val inMemoryCookieJar = object : CookieJar {
+        private val store = ConcurrentHashMap<String, MutableList<Cookie>>()
+
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            val host = url.host
+            val list = store.getOrPut(host) { mutableListOf() }
+            synchronized(list) {
+                for (c in cookies) {
+                    list.removeAll { it.name == c.name && it.domain == c.domain && it.path == c.path }
+                    if (c.expiresAt > System.currentTimeMillis()) {
+                        list.add(c)
+                    }
+                }
+            }
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> {
+            val now = System.currentTimeMillis()
+            val out = mutableListOf<Cookie>()
+            for ((_, list) in store) {
+                synchronized(list) {
+                    list.removeAll { it.expiresAt <= now }
+                    list.forEach { cookie ->
+                        if (cookie.matches(url)) out.add(cookie)
+                    }
+                }
+            }
+            return out
+        }
+    }
+
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .cookieJar(inMemoryCookieJar)
+        .addInterceptor { chain ->
+            val req = chain.request()
+            if (req.header("User-Agent") != null) {
+                chain.proceed(req)
+            } else {
+                chain.proceed(
+                    req.newBuilder()
+                        .header("User-Agent", LinerApiClient.DESKTOP_USER_AGENT)
+                        .build(),
+                )
+            }
+        }
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)

@@ -146,6 +146,7 @@ private fun LinerAppRoot(
             LinerMainShell(
                 controller = controller,
                 onPickLocalFiles = onPickLocalFiles,
+                onOpenExternalUrl = onOpenExternalUrl,
             )
         }
 
@@ -163,6 +164,7 @@ private fun LinerAppRoot(
 private fun LinerMainShell(
     controller: LinerAppController,
     onPickLocalFiles: () -> Unit,
+    onOpenExternalUrl: (String) -> Unit,
 ) {
     val colors = LinerTheme.colors
     val route by controller.currentRoute.collectAsState()
@@ -224,6 +226,7 @@ private fun LinerMainShell(
                         controller = controller,
                         bottomInsetDp = contentBottomInset,
                         onPickLocalFiles = onPickLocalFiles,
+                        onOpenExternalUrl = onOpenExternalUrl,
                     )
 
                     if (hasActiveTrack) {
@@ -264,6 +267,7 @@ private fun LinerMainShell(
                         controller = controller,
                         bottomInsetDp = contentBottomInset,
                         onPickLocalFiles = onPickLocalFiles,
+                        onOpenExternalUrl = onOpenExternalUrl,
                     )
 
                     Column(
@@ -341,6 +345,7 @@ private fun RouteContentHost(
     controller: LinerAppController,
     bottomInsetDp: androidx.compose.ui.unit.Dp,
     onPickLocalFiles: () -> Unit,
+    onOpenExternalUrl: (String) -> Unit,
 ) {
     when (route) {
         AppRoute.Home -> HomeScreen(controller = controller, bottomInsetDp = bottomInsetDp)
@@ -403,6 +408,7 @@ private fun RouteContentHost(
         AppRoute.Settings -> SettingsScreen(
             controller = controller,
             bottomInsetDp = bottomInsetDp,
+            onOpenExternalUrl = onOpenExternalUrl,
         )
     }
 }
@@ -869,27 +875,58 @@ private fun NotificationsDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(social.notifications, key = { it.id }) { n ->
+                    val isUnread = n.readAt == null
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(LinerRadii.Control))
-                            .background(colors.bgElevated)
+                            .background(if (isUnread) colors.fill else colors.bgElevated)
+                            .border(
+                                0.75.dp,
+                                if (isUnread) colors.accentBrand.copy(alpha = 0.35f) else colors.borderAlpha14,
+                                RoundedCornerShape(LinerRadii.Control),
+                            )
+                            .clickable {
+                                controller.markNotificationRead(n.id)
+                                onDismiss()
+                                controller.navigate(AppRoute.Profile(n.actor.username ?: n.actor.id))
+                            }
                             .padding(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        CoverImage(url = n.actor.avatarUrl, circle = true, modifier = Modifier.size(36.dp))
+                        Box {
+                            CoverImage(url = n.actor.avatarUrl, circle = true, modifier = Modifier.size(36.dp))
+                            if (isUnread) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.accentBrand),
+                                )
+                            }
+                        }
                         Column(Modifier.weight(1f)) {
                             val msg = when (n.kind) {
                                 "friend_request" -> "${n.actor.label} sent you a friend request"
                                 "friend_accepted" -> "${n.actor.label} accepted your friend request"
                                 else -> "Activity from ${n.actor.label}"
                             }
-                            BasicText(msg, style = typo.body.copy(color = colors.textPrimary))
+                            BasicText(
+                                msg,
+                                style = typo.body.copy(
+                                    color = colors.textPrimary,
+                                    fontWeight = if (isUnread) FontWeight.Medium else FontWeight.Normal,
+                                ),
+                            )
                         }
                         if (n.kind == "friend_request") {
                             LinerButton(
-                                onClick = { controller.acceptFriendRequest(n.actor.id) },
+                                onClick = {
+                                    controller.acceptFriendRequest(n.actor.id)
+                                    controller.dismissNotification(n.id)
+                                },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                             ) {
                                 BasicText("Accept", style = typo.caption.copy(color = colors.btnPrimaryText, fontWeight = FontWeight.SemiBold))

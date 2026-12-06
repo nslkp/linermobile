@@ -21,6 +21,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tryliner.mobile.LinerAppController
+import com.tryliner.mobile.PendingOAuthState
 import com.tryliner.mobile.ui.components.*
 import com.tryliner.mobile.ui.icons.LinerBrandLogo
 import com.tryliner.mobile.ui.icons.LinerIcon
@@ -52,6 +53,7 @@ fun LoginScreen(
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var resetSentMinutes by remember { mutableStateOf<Int?>(null) }
     var usernameAvailable by remember { mutableStateOf<Boolean?>(null) }
+    val pendingOAuth by controller.pendingOAuth.collectAsState()
 
     // Live debounced username availability check (matches `useUsernameAvailability.ts`)
     LaunchedEffect(username, mode, registerStep) {
@@ -318,6 +320,7 @@ fun LoginScreen(
                         LinerButton(
                             onClick = { controller.startOAuthSignIn("discord", onOpenUrl) },
                             variant = LinerButtonVariant.SECONDARY,
+                            enabled = pendingOAuth == null,
                             modifier = Modifier.weight(1f).height(42.dp),
                         ) {
                             BasicText("Discord", style = typo.label.copy(color = Color.White))
@@ -325,9 +328,35 @@ fun LoginScreen(
                         LinerButton(
                             onClick = { controller.startOAuthSignIn("google", onOpenUrl) },
                             variant = LinerButtonVariant.SECONDARY,
+                            enabled = pendingOAuth == null,
                             modifier = Modifier.weight(1f).height(42.dp),
                         ) {
                             BasicText("Google", style = typo.label.copy(color = Color.White))
+                        }
+                    }
+
+                    (pendingOAuth as? PendingOAuthState.Waiting)?.let { waiting ->
+                        val providerLabel = waiting.provider.replaceFirstChar { it.uppercase() }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(LinerRadii.Control))
+                                .background(Color.White.copy(alpha = 0.06f))
+                                .border(0.75.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(LinerRadii.Control))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            BasicText(
+                                text = "Waiting for $providerLabel sign-in...",
+                                style = typo.caption.copy(color = Color(0xFFDCF4CA)),
+                                modifier = Modifier.weight(1f),
+                            )
+                            BasicText(
+                                text = "Cancel",
+                                style = typo.caption.copy(color = Color.White.copy(alpha = 0.72f), fontWeight = FontWeight.SemiBold),
+                                modifier = Modifier.clickable { controller.cancelOAuthSignIn() },
+                            )
                         }
                     }
                 }
@@ -343,6 +372,241 @@ fun LoginScreen(
                 BasicText(
                     text = "Continue without account (Catalog & Local Files)",
                     style = typo.caption.copy(color = Color.White.copy(alpha = 0.62f)),
+                )
+            }
+        }
+
+        when (val oauth = pendingOAuth) {
+            is PendingOAuthState.LinkRequired -> {
+                OAuthLinkAccountDialog(
+                    state = oauth,
+                    onConnect = { pw, takeOver, onErr ->
+                        controller.connectOAuthAccount(password = pw, takeOver = takeOver, onError = onErr)
+                    },
+                    onDismiss = { controller.cancelOAuthSignIn() },
+                )
+            }
+            is PendingOAuthState.EmailRequired -> {
+                OAuthEmailSignUpDialog(
+                    state = oauth,
+                    onSubmit = { submittedEmail, onErr ->
+                        controller.finishOAuthSignUp(email = submittedEmail, onError = onErr)
+                    },
+                    onDismiss = { controller.cancelOAuthSignIn() },
+                )
+            }
+            else -> Unit
+        }
+    }
+}
+
+@Composable
+private fun OAuthLinkAccountDialog(
+    state: PendingOAuthState.LinkRequired,
+    onConnect: (password: String?, takeOver: Boolean, onError: (String?) -> Unit) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
+    val providerLabel = state.provider.replaceFirstChar { it.uppercase() }
+    val stuck = !state.hasPassword && !state.canTakeOver
+
+    var takeoverStep by remember(state.attemptId, state.hasPassword) { mutableStateOf(!state.hasPassword) }
+    var password by remember(state.attemptId) { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    val title = if (takeoverStep && !stuck) "Replace sign-in method" else "Link $providerLabel account"
+    val description = when {
+        stuck -> "An account with ${state.email} already exists. Sign in with its existing method first, then link $providerLabel in Settings."
+        takeoverStep -> "Replace the existing sign-in method on ${state.email} and continue with $providerLabel."
+        else -> "An account with ${state.email} already exists. Enter your Liner password to link $providerLabel."
+    }
+
+    LinerDialog(
+        onDismiss = { if (!busy) onDismiss() },
+        title = title,
+    ) {
+        BasicText(
+            text = description,
+            style = typo.body.copy(color = colors.textSecondary),
+        )
+        Spacer(Modifier.height(14.dp))
+
+        if (!takeoverStep && !stuck) {
+            LinerTextInput(
+                value = password,
+                onValueChange = { password = it; errorMsg = null },
+                placeholder = "Current Liner password",
+                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                isError = errorMsg != null,
+                trailing = {
+                    LinerIconButton(
+                        icon = if (showPassword) LinerIcon.EYE_OFF else LinerIcon.EYE,
+                        onClick = { showPassword = !showPassword },
+                        size = 28.dp,
+                        iconSize = 16.dp,
+                    )
+                },
+            )
+        }
+
+        if (errorMsg != null) {
+            Spacer(Modifier.height(8.dp))
+            BasicText(
+                text = errorMsg!!,
+                style = typo.caption.copy(color = colors.accentPrimary, fontWeight = FontWeight.Medium),
+            )
+        }
+
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            LinerButton(
+                onClick = {
+                    if (takeoverStep && state.hasPassword) {
+                        takeoverStep = false
+                        errorMsg = null
+                    } else {
+                        onDismiss()
+                    }
+                },
+                variant = LinerButtonVariant.SECONDARY,
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) {
+                BasicText(
+                    if (takeoverStep && state.hasPassword) "Back" else "Cancel",
+                    style = typo.label.copy(color = colors.textPrimary),
+                )
+            }
+            if (!stuck) {
+                LinerButton(
+                    onClick = {
+                        if (takeoverStep) {
+                            busy = true
+                            errorMsg = null
+                            onConnect(null, true) { err ->
+                                busy = false
+                                errorMsg = err
+                            }
+                        } else {
+                            if (password.isBlank()) {
+                                errorMsg = "Enter your Liner password."
+                                return@LinerButton
+                            }
+                            busy = true
+                            errorMsg = null
+                            onConnect(password, false) { err ->
+                                busy = false
+                                errorMsg = err
+                            }
+                        }
+                    },
+                    variant = if (takeoverStep) LinerButtonVariant.DANGER else LinerButtonVariant.PRIMARY,
+                    enabled = !busy,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    BasicText(
+                        text = when {
+                            busy -> "Connecting..."
+                            takeoverStep -> "Take Over"
+                            else -> "Link $providerLabel"
+                        },
+                        style = typo.label.copy(
+                            color = if (takeoverStep) colors.accentPrimary else colors.btnPrimaryText,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                    )
+                }
+            }
+        }
+
+        if (!takeoverStep && !stuck && state.canTakeOver) {
+            Spacer(Modifier.height(12.dp))
+            BasicText(
+                text = "Forgot password? Take over with $providerLabel",
+                style = typo.caption.copy(color = colors.textSecondary, fontWeight = FontWeight.Medium),
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .clickable(enabled = !busy) {
+                        takeoverStep = true
+                        errorMsg = null
+                    },
+            )
+        }
+    }
+}
+
+@Composable
+private fun OAuthEmailSignUpDialog(
+    state: PendingOAuthState.EmailRequired,
+    onSubmit: (email: String, onError: (String?) -> Unit) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
+    val providerLabel = state.provider.replaceFirstChar { it.uppercase() }
+    val emailRegex = remember { Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$") }
+
+    var email by remember(state.attemptId) { mutableStateOf(state.emailHint.orEmpty()) }
+    var busy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    LinerDialog(
+        onDismiss = { if (!busy) onDismiss() },
+        title = "Complete sign up",
+    ) {
+        BasicText(
+            text = "Enter an email address for your new Liner account linked with $providerLabel.",
+            style = typo.body.copy(color = colors.textSecondary),
+        )
+        Spacer(Modifier.height(14.dp))
+        LinerTextInput(
+            value = email,
+            onValueChange = { email = it; errorMsg = null },
+            placeholder = "name@example.com",
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+            isError = errorMsg != null,
+        )
+        if (errorMsg != null) {
+            Spacer(Modifier.height(8.dp))
+            BasicText(
+                text = errorMsg!!,
+                style = typo.caption.copy(color = colors.accentPrimary, fontWeight = FontWeight.Medium),
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            LinerButton(
+                onClick = onDismiss,
+                variant = LinerButtonVariant.SECONDARY,
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) {
+                BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary))
+            }
+            LinerButton(
+                onClick = {
+                    val trimmed = email.trim()
+                    if (!emailRegex.matches(trimmed)) {
+                        errorMsg = "Enter a valid email address."
+                        return@LinerButton
+                    }
+                    busy = true
+                    errorMsg = null
+                    onSubmit(trimmed) { err ->
+                        busy = false
+                        errorMsg = err
+                    }
+                },
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) {
+                BasicText(
+                    if (busy) "Creating..." else "Continue",
+                    style = typo.label.copy(color = colors.btnPrimaryText, fontWeight = FontWeight.SemiBold),
                 )
             }
         }

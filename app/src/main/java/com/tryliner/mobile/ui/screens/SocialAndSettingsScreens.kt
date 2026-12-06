@@ -1,5 +1,7 @@
 package com.tryliner.mobile.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,12 +12,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -33,6 +39,7 @@ import com.tryliner.mobile.ui.theme.LINER_ACCENT_PRESETS
 import com.tryliner.mobile.ui.theme.LinerAccentMath
 import com.tryliner.mobile.ui.theme.LinerRadii
 import com.tryliner.mobile.ui.theme.LinerTheme
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -51,6 +58,21 @@ fun ProfileScreen(
     var editingBio by remember { mutableStateOf(false) }
     var bioDraft by remember { mutableStateOf("") }
     var nameDraft by remember { mutableStateOf("") }
+    var uploadingAvatar by remember { mutableStateOf(false) }
+
+    val avatarPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent(),
+    ) { uri ->
+        if (uri != null) {
+            uploadingAvatar = true
+            controller.uploadProfileAvatar(uri) { newUrl, _ ->
+                uploadingAvatar = false
+                if (newUrl != null) {
+                    profile = profile?.let { p -> p.copy(user = p.user.copy(avatarUrl = newUrl)) }
+                }
+            }
+        }
+    }
 
     LaunchedEffect(ref) {
         loading = true
@@ -121,12 +143,33 @@ fun ProfileScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        Box {
+                        Box(
+                            modifier = Modifier.then(
+                                if (p.isOwner && !uploadingAvatar) {
+                                    Modifier.clickable { avatarPicker.launch("image/*") }
+                                } else {
+                                    Modifier
+                                },
+                            ),
+                        ) {
                             CoverImage(
                                 url = p.user.avatarUrl,
                                 circle = true,
                                 modifier = Modifier.size(68.dp),
                             )
+                            if (p.isOwner) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.bgPanel)
+                                        .border(1.dp, colors.borderAlpha33, CircleShape),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    LinerVectorIcon(LinerIcon.IMAGE, tint = colors.textPrimary, size = 12.dp)
+                                }
+                            }
                             if (presence?.online == true) {
                                 Box(
                                     modifier = Modifier
@@ -198,6 +241,37 @@ fun ProfileScreen(
                     }
 
                     if (editingBio && p.isOwner) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            LinerButton(
+                                onClick = { avatarPicker.launch("image/*") },
+                                variant = LinerButtonVariant.SECONDARY,
+                                enabled = !uploadingAvatar,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                BasicText(
+                                    if (uploadingAvatar) "Uploading..." else "Upload Avatar",
+                                    style = typo.caption.copy(color = colors.textPrimary, fontWeight = FontWeight.Medium),
+                                )
+                            }
+                            if (!p.user.avatarUrl.isNullOrBlank()) {
+                                LinerButton(
+                                    onClick = {
+                                        uploadingAvatar = true
+                                        controller.removeProfileAvatar { ok ->
+                                            uploadingAvatar = false
+                                            if (ok) {
+                                                profile = profile?.let { cur -> cur.copy(user = cur.user.copy(avatarUrl = null)) }
+                                            }
+                                        }
+                                    },
+                                    variant = LinerButtonVariant.DANGER,
+                                    enabled = !uploadingAvatar,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    BasicText("Remove Avatar", style = typo.caption.copy(color = colors.accentPrimary))
+                                }
+                            }
+                        }
                         LinerTextInput(value = nameDraft, onValueChange = { nameDraft = it }, placeholder = "Display name")
                         LinerTextInput(value = bioDraft, onValueChange = { bioDraft = it }, placeholder = "Bio", singleLine = false)
                         LinerButton(
@@ -268,6 +342,472 @@ fun ProfileScreen(
             }
         } else {
             item { EmptyStateMessage("Profile unavailable", "Sign in or check the username to view this profile.") }
+        }
+    }
+
+    val currentUser = session?.user
+    if (currentUser != null) {
+        when (val dlg = accountDialog) {
+            AccountDialogKind.Username -> ChangeUsernameDialog(
+                currentUsername = currentUser.username.orEmpty(),
+                controller = controller,
+                onDismiss = { accountDialog = null },
+            )
+            AccountDialogKind.Email -> ChangeEmailDialog(
+                currentEmail = currentUser.email,
+                controller = controller,
+                onDismiss = { accountDialog = null },
+            )
+            AccountDialogKind.Password -> ChangePasswordDialog(
+                hasPassword = currentUser.hasPassword,
+                email = currentUser.email,
+                controller = controller,
+                onDismiss = { accountDialog = null },
+            )
+            is AccountDialogKind.Disconnect -> {
+                val label = dlg.provider.replaceFirstChar { it.uppercase() }
+                LinerDialog(
+                    onDismiss = { accountDialog = null },
+                    title = "Disconnect $label",
+                ) {
+                    BasicText(
+                        text = "You will no longer be able to sign in with $label until you link it again.",
+                        style = typo.body.copy(color = colors.textSecondary),
+                    )
+                    Spacer(Modifier.height(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        LinerButton(
+                            onClick = { accountDialog = null },
+                            variant = LinerButtonVariant.SECONDARY,
+                            modifier = Modifier.weight(1f),
+                        ) { BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary)) }
+                        LinerButton(
+                            onClick = {
+                                accountDialog = null
+                                controller.disconnectAccount(dlg.provider)
+                            },
+                            variant = LinerButtonVariant.DANGER,
+                            modifier = Modifier.weight(1f),
+                        ) { BasicText("Disconnect", style = typo.label.copy(color = colors.accentPrimary, fontWeight = FontWeight.SemiBold)) }
+                    }
+                }
+            }
+            AccountDialogKind.DeleteAccount -> DeleteAccountDialog(
+                hasPassword = currentUser.hasPassword,
+                handle = currentUser.username?.let { "@$it" } ?: currentUser.email,
+                controller = controller,
+                onDismiss = { accountDialog = null },
+            )
+            null -> Unit
+        }
+    }
+}
+
+private sealed interface AccountDialogKind {
+    data object Username : AccountDialogKind
+    data object Email : AccountDialogKind
+    data object Password : AccountDialogKind
+    data class Disconnect(val provider: String) : AccountDialogKind
+    data object DeleteAccount : AccountDialogKind
+}
+
+@Composable
+private fun AccountActionRow(
+    title: String,
+    subtitle: String,
+    actionLabel: String?,
+    onAction: () -> Unit,
+) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(LinerRadii.Control))
+            .background(colors.fill.copy(alpha = 0.55f))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+            BasicText(title, style = typo.body.copy(color = colors.textPrimary, fontWeight = FontWeight.Medium))
+            BasicText(subtitle, style = typo.caption.copy(color = colors.textTertiary), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        if (actionLabel != null) {
+            LinerButton(
+                onClick = onAction,
+                variant = LinerButtonVariant.SECONDARY,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                BasicText(actionLabel, style = typo.caption.copy(color = colors.textPrimary, fontWeight = FontWeight.Medium))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChangeUsernameDialog(
+    currentUsername: String,
+    controller: LinerAppController,
+    onDismiss: () -> Unit,
+) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
+    var draft by remember { mutableStateOf(currentUsername) }
+    var available by remember { mutableStateOf<Boolean?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(draft) {
+        val clean = draft.trim().lowercase()
+        if (clean.equals(currentUsername, ignoreCase = true) || !Regex("^[a-z0-9_]{3,30}$").matches(clean)) {
+            available = null
+            return@LaunchedEffect
+        }
+        delay(350L)
+        available = controller.checkUsernameAvailable(clean)
+    }
+
+    LinerDialog(onDismiss = { if (!busy) onDismiss() }, title = "Change Username") {
+        LinerTextInput(
+            value = draft,
+            onValueChange = {
+                draft = it.lowercase().filter { ch -> ch in 'a'..'z' || ch in '0'..'9' || ch == '_' }
+                errorMsg = null
+            },
+            placeholder = "New username (3-30 chars)",
+            isError = available == false || errorMsg != null,
+        )
+        if (available != null) {
+            Spacer(Modifier.height(6.dp))
+            BasicText(
+                text = if (available == true) "@$draft is available" else "@$draft is already taken",
+                style = typo.caption.copy(color = if (available == true) Color(0xFF22C55E) else colors.accentPrimary),
+            )
+        }
+        if (errorMsg != null) {
+            Spacer(Modifier.height(6.dp))
+            BasicText(errorMsg!!, style = typo.caption.copy(color = colors.accentPrimary))
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            LinerButton(
+                onClick = onDismiss,
+                variant = LinerButtonVariant.SECONDARY,
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) { BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary)) }
+            LinerButton(
+                onClick = {
+                    val clean = draft.trim().lowercase()
+                    if (!Regex("^[a-z0-9_]{3,30}$").matches(clean)) {
+                        errorMsg = "Username must be 3-30 lowercase letters, numbers, or underscores."
+                        return@LinerButton
+                    }
+                    if (clean.equals(currentUsername, ignoreCase = true)) {
+                        onDismiss()
+                        return@LinerButton
+                    }
+                    busy = true
+                    errorMsg = null
+                    controller.changeUsername(clean) { err ->
+                        busy = false
+                        if (err == null) onDismiss() else errorMsg = err
+                    }
+                },
+                enabled = !busy && available != false,
+                modifier = Modifier.weight(1f),
+            ) {
+                BasicText(if (busy) "Saving..." else "Save", style = typo.label.copy(color = colors.btnPrimaryText, fontWeight = FontWeight.SemiBold))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChangeEmailDialog(
+    currentEmail: String,
+    controller: LinerAppController,
+    onDismiss: () -> Unit,
+) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
+    val emailRegex = remember { Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$") }
+    var newEmail by remember { mutableStateOf("") }
+    var currentPassword by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    LinerDialog(onDismiss = { if (!busy) onDismiss() }, title = "Change Email") {
+        BasicText("Current: $currentEmail", style = typo.caption.copy(color = colors.textTertiary))
+        Spacer(Modifier.height(10.dp))
+        LinerTextInput(
+            value = newEmail,
+            onValueChange = { newEmail = it; errorMsg = null },
+            placeholder = "New email address",
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+        )
+        Spacer(Modifier.height(10.dp))
+        LinerTextInput(
+            value = currentPassword,
+            onValueChange = { currentPassword = it; errorMsg = null },
+            placeholder = "Current password",
+            visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            trailing = {
+                LinerIconButton(
+                    icon = if (showPassword) LinerIcon.EYE_OFF else LinerIcon.EYE,
+                    onClick = { showPassword = !showPassword },
+                    size = 28.dp,
+                    iconSize = 16.dp,
+                )
+            },
+        )
+        if (errorMsg != null) {
+            Spacer(Modifier.height(8.dp))
+            BasicText(errorMsg!!, style = typo.caption.copy(color = colors.accentPrimary))
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            LinerButton(
+                onClick = onDismiss,
+                variant = LinerButtonVariant.SECONDARY,
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) { BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary)) }
+            LinerButton(
+                onClick = {
+                    val trimmed = newEmail.trim()
+                    if (!emailRegex.matches(trimmed)) {
+                        errorMsg = "Please enter a valid email address."
+                        return@LinerButton
+                    }
+                    if (trimmed.equals(currentEmail, ignoreCase = true)) {
+                        errorMsg = "New email must differ from your current email."
+                        return@LinerButton
+                    }
+                    if (currentPassword.isBlank()) {
+                        errorMsg = "Current password is required."
+                        return@LinerButton
+                    }
+                    busy = true
+                    errorMsg = null
+                    controller.changeEmail(trimmed, currentPassword) { err ->
+                        busy = false
+                        if (err == null) onDismiss() else errorMsg = err
+                    }
+                },
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) {
+                BasicText(if (busy) "Saving..." else "Update Email", style = typo.label.copy(color = colors.btnPrimaryText, fontWeight = FontWeight.SemiBold))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChangePasswordDialog(
+    hasPassword: Boolean,
+    email: String,
+    controller: LinerAppController,
+    onDismiss: () -> Unit,
+) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
+    var currentPassword by remember { mutableStateOf("") }
+    var newPassword by remember { mutableStateOf("") }
+    var repeatPassword by remember { mutableStateOf("") }
+    var signOutOthers by remember { mutableStateOf(true) }
+    var showPasswords by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var resetMessage by remember { mutableStateOf<String?>(null) }
+
+    val visual = if (showPasswords) VisualTransformation.None else PasswordVisualTransformation()
+
+    LinerDialog(
+        onDismiss = { if (!busy) onDismiss() },
+        title = if (hasPassword) "Change Password" else "Set Password",
+    ) {
+        if (hasPassword) {
+            LinerTextInput(
+                value = currentPassword,
+                onValueChange = { currentPassword = it; errorMsg = null },
+                placeholder = "Current password",
+                visualTransformation = visual,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                trailing = {
+                    LinerIconButton(
+                        icon = if (showPasswords) LinerIcon.EYE_OFF else LinerIcon.EYE,
+                        onClick = { showPasswords = !showPasswords },
+                        size = 28.dp,
+                        iconSize = 16.dp,
+                    )
+                },
+            )
+            Spacer(Modifier.height(6.dp))
+            if (resetMessage != null) {
+                BasicText(resetMessage!!, style = typo.caption.copy(color = Color(0xFF22C55E)))
+            } else {
+                BasicText(
+                    "Forgot password? Send recovery link",
+                    style = typo.caption.copy(color = colors.textTertiary, fontWeight = FontWeight.Medium),
+                    modifier = Modifier.clickable(enabled = !busy) {
+                        controller.requestPasswordReset(email) { mins, err ->
+                            resetMessage = if (mins != null) "Recovery link sent to $email (valid $mins min)." else err
+                        }
+                    },
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+        LinerTextInput(
+            value = newPassword,
+            onValueChange = { newPassword = it; errorMsg = null },
+            placeholder = "New password (min 8 characters)",
+            visualTransformation = visual,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        )
+        Spacer(Modifier.height(10.dp))
+        LinerTextInput(
+            value = repeatPassword,
+            onValueChange = { repeatPassword = it; errorMsg = null },
+            placeholder = "Confirm new password",
+            visualTransformation = visual,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        )
+        Spacer(Modifier.height(12.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(LinerRadii.Control))
+                .background(colors.fill)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BasicText(
+                "Sign out other sessions",
+                style = typo.body.copy(color = colors.textPrimary, fontWeight = FontWeight.Medium),
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+            )
+            LinerToggleSwitch(checked = signOutOthers, onCheckedChange = { signOutOthers = it })
+        }
+        if (errorMsg != null) {
+            Spacer(Modifier.height(8.dp))
+            BasicText(errorMsg!!, style = typo.caption.copy(color = colors.accentPrimary))
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            LinerButton(
+                onClick = onDismiss,
+                variant = LinerButtonVariant.SECONDARY,
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) { BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary)) }
+            LinerButton(
+                onClick = {
+                    if (hasPassword && currentPassword.isBlank()) {
+                        errorMsg = "Enter your current password."
+                        return@LinerButton
+                    }
+                    if (newPassword.length < 8) {
+                        errorMsg = "Password must be at least 8 characters."
+                        return@LinerButton
+                    }
+                    if (newPassword != repeatPassword) {
+                        errorMsg = "Passwords do not match."
+                        return@LinerButton
+                    }
+                    busy = true
+                    errorMsg = null
+                    controller.changePassword(
+                        currentPassword = if (hasPassword) currentPassword else null,
+                        newPassword = newPassword,
+                        signOutOtherSessions = signOutOthers,
+                    ) { err ->
+                        busy = false
+                        if (err == null) onDismiss() else errorMsg = err
+                    }
+                },
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) {
+                BasicText(
+                    if (busy) "Saving..." else if (hasPassword) "Update" else "Set Password",
+                    style = typo.label.copy(color = colors.btnPrimaryText, fontWeight = FontWeight.SemiBold),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeleteAccountDialog(
+    hasPassword: Boolean,
+    handle: String,
+    controller: LinerAppController,
+    onDismiss: () -> Unit,
+) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
+    var input by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    val ready = if (hasPassword) {
+        input.isNotEmpty()
+    } else {
+        input.trim().removePrefix("@").equals(handle.removePrefix("@"), ignoreCase = true)
+    }
+
+    LinerDialog(onDismiss = { if (!busy) onDismiss() }, title = "Delete Account") {
+        BasicText(
+            text = "This permanently deletes your Liner account, playlists, likes, and history.",
+            style = typo.body.copy(color = colors.textSecondary),
+        )
+        Spacer(Modifier.height(12.dp))
+        LinerTextInput(
+            value = input,
+            onValueChange = { input = it; errorMsg = null },
+            placeholder = if (hasPassword) "Enter current password" else "Type $handle to confirm",
+            visualTransformation = if (hasPassword) PasswordVisualTransformation() else VisualTransformation.None,
+            keyboardOptions = KeyboardOptions(keyboardType = if (hasPassword) KeyboardType.Password else KeyboardType.Text),
+            isError = errorMsg != null,
+        )
+        if (errorMsg != null) {
+            Spacer(Modifier.height(8.dp))
+            BasicText(errorMsg!!, style = typo.caption.copy(color = colors.accentPrimary))
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            LinerButton(
+                onClick = onDismiss,
+                variant = LinerButtonVariant.SECONDARY,
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) { BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary)) }
+            LinerButton(
+                onClick = {
+                    if (!ready || busy) return@LinerButton
+                    busy = true
+                    errorMsg = null
+                    controller.deleteAccount(
+                        password = if (hasPassword) input else null,
+                        confirmation = if (hasPassword) null else input.trim(),
+                    ) { err ->
+                        busy = false
+                        if (err == null) onDismiss() else errorMsg = err
+                    }
+                },
+                variant = LinerButtonVariant.DANGER,
+                enabled = ready && !busy,
+                modifier = Modifier.weight(1f),
+            ) {
+                BasicText(if (busy) "Deleting..." else "Delete", style = typo.label.copy(color = colors.accentPrimary, fontWeight = FontWeight.SemiBold))
+            }
         }
     }
 }
@@ -425,6 +965,472 @@ fun FriendsScreen(
             }
         }
     }
+
+    val currentUser = session?.user
+    if (currentUser != null) {
+        when (val dlg = accountDialog) {
+            AccountDialogKind.Username -> ChangeUsernameDialog(
+                currentUsername = currentUser.username.orEmpty(),
+                controller = controller,
+                onDismiss = { accountDialog = null },
+            )
+            AccountDialogKind.Email -> ChangeEmailDialog(
+                currentEmail = currentUser.email,
+                controller = controller,
+                onDismiss = { accountDialog = null },
+            )
+            AccountDialogKind.Password -> ChangePasswordDialog(
+                hasPassword = currentUser.hasPassword,
+                email = currentUser.email,
+                controller = controller,
+                onDismiss = { accountDialog = null },
+            )
+            is AccountDialogKind.Disconnect -> {
+                val label = dlg.provider.replaceFirstChar { it.uppercase() }
+                LinerDialog(
+                    onDismiss = { accountDialog = null },
+                    title = "Disconnect $label",
+                ) {
+                    BasicText(
+                        text = "You will no longer be able to sign in with $label until you link it again.",
+                        style = typo.body.copy(color = colors.textSecondary),
+                    )
+                    Spacer(Modifier.height(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        LinerButton(
+                            onClick = { accountDialog = null },
+                            variant = LinerButtonVariant.SECONDARY,
+                            modifier = Modifier.weight(1f),
+                        ) { BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary)) }
+                        LinerButton(
+                            onClick = {
+                                accountDialog = null
+                                controller.disconnectAccount(dlg.provider)
+                            },
+                            variant = LinerButtonVariant.DANGER,
+                            modifier = Modifier.weight(1f),
+                        ) { BasicText("Disconnect", style = typo.label.copy(color = colors.accentPrimary, fontWeight = FontWeight.SemiBold)) }
+                    }
+                }
+            }
+            AccountDialogKind.DeleteAccount -> DeleteAccountDialog(
+                hasPassword = currentUser.hasPassword,
+                handle = currentUser.username?.let { "@$it" } ?: currentUser.email,
+                controller = controller,
+                onDismiss = { accountDialog = null },
+            )
+            null -> Unit
+        }
+    }
+}
+
+private sealed interface AccountDialogKind {
+    data object Username : AccountDialogKind
+    data object Email : AccountDialogKind
+    data object Password : AccountDialogKind
+    data class Disconnect(val provider: String) : AccountDialogKind
+    data object DeleteAccount : AccountDialogKind
+}
+
+@Composable
+private fun AccountActionRow(
+    title: String,
+    subtitle: String,
+    actionLabel: String?,
+    onAction: () -> Unit,
+) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(LinerRadii.Control))
+            .background(colors.fill.copy(alpha = 0.55f))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+            BasicText(title, style = typo.body.copy(color = colors.textPrimary, fontWeight = FontWeight.Medium))
+            BasicText(subtitle, style = typo.caption.copy(color = colors.textTertiary), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        if (actionLabel != null) {
+            LinerButton(
+                onClick = onAction,
+                variant = LinerButtonVariant.SECONDARY,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                BasicText(actionLabel, style = typo.caption.copy(color = colors.textPrimary, fontWeight = FontWeight.Medium))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChangeUsernameDialog(
+    currentUsername: String,
+    controller: LinerAppController,
+    onDismiss: () -> Unit,
+) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
+    var draft by remember { mutableStateOf(currentUsername) }
+    var available by remember { mutableStateOf<Boolean?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(draft) {
+        val clean = draft.trim().lowercase()
+        if (clean.equals(currentUsername, ignoreCase = true) || !Regex("^[a-z0-9_]{3,30}$").matches(clean)) {
+            available = null
+            return@LaunchedEffect
+        }
+        delay(350L)
+        available = controller.checkUsernameAvailable(clean)
+    }
+
+    LinerDialog(onDismiss = { if (!busy) onDismiss() }, title = "Change Username") {
+        LinerTextInput(
+            value = draft,
+            onValueChange = {
+                draft = it.lowercase().filter { ch -> ch in 'a'..'z' || ch in '0'..'9' || ch == '_' }
+                errorMsg = null
+            },
+            placeholder = "New username (3-30 chars)",
+            isError = available == false || errorMsg != null,
+        )
+        if (available != null) {
+            Spacer(Modifier.height(6.dp))
+            BasicText(
+                text = if (available == true) "@$draft is available" else "@$draft is already taken",
+                style = typo.caption.copy(color = if (available == true) Color(0xFF22C55E) else colors.accentPrimary),
+            )
+        }
+        if (errorMsg != null) {
+            Spacer(Modifier.height(6.dp))
+            BasicText(errorMsg!!, style = typo.caption.copy(color = colors.accentPrimary))
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            LinerButton(
+                onClick = onDismiss,
+                variant = LinerButtonVariant.SECONDARY,
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) { BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary)) }
+            LinerButton(
+                onClick = {
+                    val clean = draft.trim().lowercase()
+                    if (!Regex("^[a-z0-9_]{3,30}$").matches(clean)) {
+                        errorMsg = "Username must be 3-30 lowercase letters, numbers, or underscores."
+                        return@LinerButton
+                    }
+                    if (clean.equals(currentUsername, ignoreCase = true)) {
+                        onDismiss()
+                        return@LinerButton
+                    }
+                    busy = true
+                    errorMsg = null
+                    controller.changeUsername(clean) { err ->
+                        busy = false
+                        if (err == null) onDismiss() else errorMsg = err
+                    }
+                },
+                enabled = !busy && available != false,
+                modifier = Modifier.weight(1f),
+            ) {
+                BasicText(if (busy) "Saving..." else "Save", style = typo.label.copy(color = colors.btnPrimaryText, fontWeight = FontWeight.SemiBold))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChangeEmailDialog(
+    currentEmail: String,
+    controller: LinerAppController,
+    onDismiss: () -> Unit,
+) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
+    val emailRegex = remember { Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$") }
+    var newEmail by remember { mutableStateOf("") }
+    var currentPassword by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    LinerDialog(onDismiss = { if (!busy) onDismiss() }, title = "Change Email") {
+        BasicText("Current: $currentEmail", style = typo.caption.copy(color = colors.textTertiary))
+        Spacer(Modifier.height(10.dp))
+        LinerTextInput(
+            value = newEmail,
+            onValueChange = { newEmail = it; errorMsg = null },
+            placeholder = "New email address",
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+        )
+        Spacer(Modifier.height(10.dp))
+        LinerTextInput(
+            value = currentPassword,
+            onValueChange = { currentPassword = it; errorMsg = null },
+            placeholder = "Current password",
+            visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            trailing = {
+                LinerIconButton(
+                    icon = if (showPassword) LinerIcon.EYE_OFF else LinerIcon.EYE,
+                    onClick = { showPassword = !showPassword },
+                    size = 28.dp,
+                    iconSize = 16.dp,
+                )
+            },
+        )
+        if (errorMsg != null) {
+            Spacer(Modifier.height(8.dp))
+            BasicText(errorMsg!!, style = typo.caption.copy(color = colors.accentPrimary))
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            LinerButton(
+                onClick = onDismiss,
+                variant = LinerButtonVariant.SECONDARY,
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) { BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary)) }
+            LinerButton(
+                onClick = {
+                    val trimmed = newEmail.trim()
+                    if (!emailRegex.matches(trimmed)) {
+                        errorMsg = "Please enter a valid email address."
+                        return@LinerButton
+                    }
+                    if (trimmed.equals(currentEmail, ignoreCase = true)) {
+                        errorMsg = "New email must differ from your current email."
+                        return@LinerButton
+                    }
+                    if (currentPassword.isBlank()) {
+                        errorMsg = "Current password is required."
+                        return@LinerButton
+                    }
+                    busy = true
+                    errorMsg = null
+                    controller.changeEmail(trimmed, currentPassword) { err ->
+                        busy = false
+                        if (err == null) onDismiss() else errorMsg = err
+                    }
+                },
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) {
+                BasicText(if (busy) "Saving..." else "Update Email", style = typo.label.copy(color = colors.btnPrimaryText, fontWeight = FontWeight.SemiBold))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChangePasswordDialog(
+    hasPassword: Boolean,
+    email: String,
+    controller: LinerAppController,
+    onDismiss: () -> Unit,
+) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
+    var currentPassword by remember { mutableStateOf("") }
+    var newPassword by remember { mutableStateOf("") }
+    var repeatPassword by remember { mutableStateOf("") }
+    var signOutOthers by remember { mutableStateOf(true) }
+    var showPasswords by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var resetMessage by remember { mutableStateOf<String?>(null) }
+
+    val visual = if (showPasswords) VisualTransformation.None else PasswordVisualTransformation()
+
+    LinerDialog(
+        onDismiss = { if (!busy) onDismiss() },
+        title = if (hasPassword) "Change Password" else "Set Password",
+    ) {
+        if (hasPassword) {
+            LinerTextInput(
+                value = currentPassword,
+                onValueChange = { currentPassword = it; errorMsg = null },
+                placeholder = "Current password",
+                visualTransformation = visual,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                trailing = {
+                    LinerIconButton(
+                        icon = if (showPasswords) LinerIcon.EYE_OFF else LinerIcon.EYE,
+                        onClick = { showPasswords = !showPasswords },
+                        size = 28.dp,
+                        iconSize = 16.dp,
+                    )
+                },
+            )
+            Spacer(Modifier.height(6.dp))
+            if (resetMessage != null) {
+                BasicText(resetMessage!!, style = typo.caption.copy(color = Color(0xFF22C55E)))
+            } else {
+                BasicText(
+                    "Forgot password? Send recovery link",
+                    style = typo.caption.copy(color = colors.textTertiary, fontWeight = FontWeight.Medium),
+                    modifier = Modifier.clickable(enabled = !busy) {
+                        controller.requestPasswordReset(email) { mins, err ->
+                            resetMessage = if (mins != null) "Recovery link sent to $email (valid $mins min)." else err
+                        }
+                    },
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+        LinerTextInput(
+            value = newPassword,
+            onValueChange = { newPassword = it; errorMsg = null },
+            placeholder = "New password (min 8 characters)",
+            visualTransformation = visual,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        )
+        Spacer(Modifier.height(10.dp))
+        LinerTextInput(
+            value = repeatPassword,
+            onValueChange = { repeatPassword = it; errorMsg = null },
+            placeholder = "Confirm new password",
+            visualTransformation = visual,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        )
+        Spacer(Modifier.height(12.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(LinerRadii.Control))
+                .background(colors.fill)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BasicText(
+                "Sign out other sessions",
+                style = typo.body.copy(color = colors.textPrimary, fontWeight = FontWeight.Medium),
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+            )
+            LinerToggleSwitch(checked = signOutOthers, onCheckedChange = { signOutOthers = it })
+        }
+        if (errorMsg != null) {
+            Spacer(Modifier.height(8.dp))
+            BasicText(errorMsg!!, style = typo.caption.copy(color = colors.accentPrimary))
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            LinerButton(
+                onClick = onDismiss,
+                variant = LinerButtonVariant.SECONDARY,
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) { BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary)) }
+            LinerButton(
+                onClick = {
+                    if (hasPassword && currentPassword.isBlank()) {
+                        errorMsg = "Enter your current password."
+                        return@LinerButton
+                    }
+                    if (newPassword.length < 8) {
+                        errorMsg = "Password must be at least 8 characters."
+                        return@LinerButton
+                    }
+                    if (newPassword != repeatPassword) {
+                        errorMsg = "Passwords do not match."
+                        return@LinerButton
+                    }
+                    busy = true
+                    errorMsg = null
+                    controller.changePassword(
+                        currentPassword = if (hasPassword) currentPassword else null,
+                        newPassword = newPassword,
+                        signOutOtherSessions = signOutOthers,
+                    ) { err ->
+                        busy = false
+                        if (err == null) onDismiss() else errorMsg = err
+                    }
+                },
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) {
+                BasicText(
+                    if (busy) "Saving..." else if (hasPassword) "Update" else "Set Password",
+                    style = typo.label.copy(color = colors.btnPrimaryText, fontWeight = FontWeight.SemiBold),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeleteAccountDialog(
+    hasPassword: Boolean,
+    handle: String,
+    controller: LinerAppController,
+    onDismiss: () -> Unit,
+) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
+    var input by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    val ready = if (hasPassword) {
+        input.isNotEmpty()
+    } else {
+        input.trim().removePrefix("@").equals(handle.removePrefix("@"), ignoreCase = true)
+    }
+
+    LinerDialog(onDismiss = { if (!busy) onDismiss() }, title = "Delete Account") {
+        BasicText(
+            text = "This permanently deletes your Liner account, playlists, likes, and history.",
+            style = typo.body.copy(color = colors.textSecondary),
+        )
+        Spacer(Modifier.height(12.dp))
+        LinerTextInput(
+            value = input,
+            onValueChange = { input = it; errorMsg = null },
+            placeholder = if (hasPassword) "Enter current password" else "Type $handle to confirm",
+            visualTransformation = if (hasPassword) PasswordVisualTransformation() else VisualTransformation.None,
+            keyboardOptions = KeyboardOptions(keyboardType = if (hasPassword) KeyboardType.Password else KeyboardType.Text),
+            isError = errorMsg != null,
+        )
+        if (errorMsg != null) {
+            Spacer(Modifier.height(8.dp))
+            BasicText(errorMsg!!, style = typo.caption.copy(color = colors.accentPrimary))
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            LinerButton(
+                onClick = onDismiss,
+                variant = LinerButtonVariant.SECONDARY,
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) { BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary)) }
+            LinerButton(
+                onClick = {
+                    if (!ready || busy) return@LinerButton
+                    busy = true
+                    errorMsg = null
+                    controller.deleteAccount(
+                        password = if (hasPassword) input else null,
+                        confirmation = if (hasPassword) null else input.trim(),
+                    ) { err ->
+                        busy = false
+                        if (err == null) onDismiss() else errorMsg = err
+                    }
+                },
+                variant = LinerButtonVariant.DANGER,
+                enabled = ready && !busy,
+                modifier = Modifier.weight(1f),
+            ) {
+                BasicText(if (busy) "Deleting..." else "Delete", style = typo.label.copy(color = colors.accentPrimary, fontWeight = FontWeight.SemiBold))
+            }
+        }
+    }
 }
 
 /**
@@ -435,6 +1441,7 @@ fun FriendsScreen(
 fun SettingsScreen(
     controller: LinerAppController,
     bottomInsetDp: Dp,
+    onOpenExternalUrl: (String) -> Unit,
 ) {
     val colors = LinerTheme.colors
     val typo = LinerTheme.typography
@@ -442,6 +1449,7 @@ fun SettingsScreen(
     val session by controller.session.collectAsState()
     val social by controller.social.collectAsState()
     val usage by controller.storageUsage.collectAsState()
+    val connectingProvider by controller.connectingProvider.collectAsState()
     val realtimeConnected by controller.container.realtimeClient.connected.collectAsState()
     val apiHealthy by controller.container.apiClient.connectionHealthy.collectAsState()
     val canGoBack by controller.canGoBack.collectAsState()
@@ -449,6 +1457,7 @@ fun SettingsScreen(
 
     val tabs = listOf("Appearance", "Playback", "Storage", "Account", "About")
     var activeTab by remember { mutableStateOf(tabs.first()) }
+    var accountDialog by remember { mutableStateOf<AccountDialogKind?>(null) }
 
     LaunchedEffect(activeTab) {
         if (activeTab == "Storage") controller.refreshStorageUsage()
@@ -664,7 +1673,15 @@ fun SettingsScreen(
                             CoverImage(url = user.avatarUrl, circle = true, modifier = Modifier.size(50.dp))
                             Column(Modifier.weight(1f)) {
                                 BasicText(user.displayName ?: user.username ?: "Account", style = typo.title.copy(color = colors.textPrimary))
-                                BasicText(user.email, style = typo.caption.copy(color = colors.textTertiary))
+                                BasicText(
+                                    buildString {
+                                        user.username?.let { append("@$it • ") }
+                                        append(user.email)
+                                    },
+                                    style = typo.caption.copy(color = colors.textTertiary),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                         LinerButton(
@@ -673,28 +1690,106 @@ fun SettingsScreen(
                             modifier = Modifier.fillMaxWidth(),
                         ) { BasicText("Open My Profile", style = typo.label.copy(color = colors.textPrimary)) }
 
-                        if (social.connections.isNotEmpty()) {
-                            BasicText("Connected Accounts", style = typo.title.copy(color = colors.textPrimary))
-                            social.connections.forEach { conn ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Column(Modifier.weight(1f)) {
-                                        BasicText(
-                                            conn.provider.replaceFirstChar { it.uppercase() },
-                                            style = typo.body.copy(color = colors.textPrimary, fontWeight = FontWeight.Medium),
-                                        )
-                                        BasicText(
-                                            conn.account?.let { it.displayName ?: "@${it.username}" } ?: "Not linked",
-                                            style = typo.caption.copy(color = colors.textTertiary),
-                                        )
-                                    }
+                        // Sign-in & Account Credentials section (1:1 with AccountTab.tsx)
+                        BasicText("Sign-In & Credentials", style = typo.title.copy(color = colors.textPrimary))
+
+                        AccountActionRow(
+                            title = "Username",
+                            subtitle = user.username?.let { "@$it" } ?: "Not set",
+                            actionLabel = "Change",
+                            onAction = { accountDialog = AccountDialogKind.Username },
+                        )
+
+                        AccountActionRow(
+                            title = "Email",
+                            subtitle = if (user.hasPassword) user.email else "${user.email} (Set a password first to change)",
+                            actionLabel = if (user.hasPassword) "Change" else null,
+                            onAction = { accountDialog = AccountDialogKind.Email },
+                        )
+
+                        AccountActionRow(
+                            title = "Password",
+                            subtitle = when {
+                                !user.hasPassword -> "Not set"
+                                !user.passwordChangedAt.isNullOrBlank() -> "Changed ${user.passwordChangedAt.take(10)}"
+                                else -> "Password enabled"
+                            },
+                            actionLabel = if (user.hasPassword) "Change" else "Set",
+                            onAction = { accountDialog = AccountDialogKind.Password },
+                        )
+
+                        val displayedConnections = social.connections.ifEmpty {
+                            listOf(
+                                AccountConnection(provider = "google", available = true),
+                                AccountConnection(provider = "discord", available = true),
+                            )
+                        }
+                        BasicText("Connected Accounts", style = typo.title.copy(color = colors.textPrimary))
+                        displayedConnections.forEach { conn ->
+                            val providerName = conn.provider.replaceFirstChar { it.uppercase() }
+                            val isWaiting = connectingProvider == conn.provider
+                            val linked = conn.account != null
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(LinerRadii.Control))
+                                    .background(colors.fill.copy(alpha = 0.55f))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f).padding(end = 8.dp)) {
                                     BasicText(
-                                        if (conn.account != null) "Linked" else "Available",
-                                        style = typo.caption.copy(color = if (conn.account != null) Color(0xFF22C55E) else colors.textTertiary),
+                                        providerName,
+                                        style = typo.body.copy(color = colors.textPrimary, fontWeight = FontWeight.Medium),
                                     )
+                                    BasicText(
+                                        text = when {
+                                            isWaiting -> "Waiting for $providerName authorization..."
+                                            linked -> conn.account?.let { it.displayName ?: "@${it.username}" }.orEmpty()
+                                            !conn.available -> "Unavailable"
+                                            else -> "Not linked"
+                                        },
+                                        style = typo.caption.copy(
+                                            color = if (isWaiting) colors.accentBrandText else colors.textTertiary,
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                when {
+                                    isWaiting -> {
+                                        LinerButton(
+                                            onClick = { controller.cancelConnectAccount() },
+                                            variant = LinerButtonVariant.SECONDARY,
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                        ) {
+                                            BasicText("Cancel", style = typo.caption.copy(color = colors.textPrimary))
+                                        }
+                                    }
+                                    linked -> {
+                                        LinerButton(
+                                            onClick = { accountDialog = AccountDialogKind.Disconnect(conn.provider) },
+                                            variant = LinerButtonVariant.DANGER,
+                                            enabled = !conn.onlySignInMethod,
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                        ) {
+                                            BasicText(
+                                                if (conn.onlySignInMethod) "Only method" else "Disconnect",
+                                                style = typo.caption.copy(color = colors.accentPrimary),
+                                            )
+                                        }
+                                    }
+                                    conn.available -> {
+                                        LinerButton(
+                                            onClick = { controller.connectAccount(conn.provider, onOpenExternalUrl) },
+                                            variant = LinerButtonVariant.SECONDARY,
+                                            enabled = connectingProvider == null,
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        ) {
+                                            BasicText("Connect", style = typo.caption.copy(color = colors.textPrimary, fontWeight = FontWeight.Medium))
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -772,9 +1867,15 @@ fun SettingsScreen(
 
                         LinerButton(
                             onClick = { controller.signOut() },
+                            variant = LinerButtonVariant.SECONDARY,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { BasicText("Sign out", style = typo.label.copy(color = colors.textPrimary, fontWeight = FontWeight.SemiBold)) }
+
+                        LinerButton(
+                            onClick = { accountDialog = AccountDialogKind.DeleteAccount },
                             variant = LinerButtonVariant.DANGER,
                             modifier = Modifier.fillMaxWidth(),
-                        ) { BasicText("Sign out", style = typo.label.copy(color = colors.accentPrimary, fontWeight = FontWeight.SemiBold)) }
+                        ) { BasicText("Delete account", style = typo.caption.copy(color = colors.accentPrimary, fontWeight = FontWeight.SemiBold)) }
                     } else {
                         BasicText("Not signed in", style = typo.title.copy(color = colors.textPrimary))
                         BasicText(
@@ -825,6 +1926,472 @@ fun SettingsScreen(
                         BasicText("Media3 ExoPlayer + 10-Band DSP", style = typo.mono.copy(color = colors.textPrimary))
                     }
                 }
+            }
+        }
+    }
+
+    val currentUser = session?.user
+    if (currentUser != null) {
+        when (val dlg = accountDialog) {
+            AccountDialogKind.Username -> ChangeUsernameDialog(
+                currentUsername = currentUser.username.orEmpty(),
+                controller = controller,
+                onDismiss = { accountDialog = null },
+            )
+            AccountDialogKind.Email -> ChangeEmailDialog(
+                currentEmail = currentUser.email,
+                controller = controller,
+                onDismiss = { accountDialog = null },
+            )
+            AccountDialogKind.Password -> ChangePasswordDialog(
+                hasPassword = currentUser.hasPassword,
+                email = currentUser.email,
+                controller = controller,
+                onDismiss = { accountDialog = null },
+            )
+            is AccountDialogKind.Disconnect -> {
+                val label = dlg.provider.replaceFirstChar { it.uppercase() }
+                LinerDialog(
+                    onDismiss = { accountDialog = null },
+                    title = "Disconnect $label",
+                ) {
+                    BasicText(
+                        text = "You will no longer be able to sign in with $label until you link it again.",
+                        style = typo.body.copy(color = colors.textSecondary),
+                    )
+                    Spacer(Modifier.height(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        LinerButton(
+                            onClick = { accountDialog = null },
+                            variant = LinerButtonVariant.SECONDARY,
+                            modifier = Modifier.weight(1f),
+                        ) { BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary)) }
+                        LinerButton(
+                            onClick = {
+                                accountDialog = null
+                                controller.disconnectAccount(dlg.provider)
+                            },
+                            variant = LinerButtonVariant.DANGER,
+                            modifier = Modifier.weight(1f),
+                        ) { BasicText("Disconnect", style = typo.label.copy(color = colors.accentPrimary, fontWeight = FontWeight.SemiBold)) }
+                    }
+                }
+            }
+            AccountDialogKind.DeleteAccount -> DeleteAccountDialog(
+                hasPassword = currentUser.hasPassword,
+                handle = currentUser.username?.let { "@$it" } ?: currentUser.email,
+                controller = controller,
+                onDismiss = { accountDialog = null },
+            )
+            null -> Unit
+        }
+    }
+}
+
+private sealed interface AccountDialogKind {
+    data object Username : AccountDialogKind
+    data object Email : AccountDialogKind
+    data object Password : AccountDialogKind
+    data class Disconnect(val provider: String) : AccountDialogKind
+    data object DeleteAccount : AccountDialogKind
+}
+
+@Composable
+private fun AccountActionRow(
+    title: String,
+    subtitle: String,
+    actionLabel: String?,
+    onAction: () -> Unit,
+) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(LinerRadii.Control))
+            .background(colors.fill.copy(alpha = 0.55f))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+            BasicText(title, style = typo.body.copy(color = colors.textPrimary, fontWeight = FontWeight.Medium))
+            BasicText(subtitle, style = typo.caption.copy(color = colors.textTertiary), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        if (actionLabel != null) {
+            LinerButton(
+                onClick = onAction,
+                variant = LinerButtonVariant.SECONDARY,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                BasicText(actionLabel, style = typo.caption.copy(color = colors.textPrimary, fontWeight = FontWeight.Medium))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChangeUsernameDialog(
+    currentUsername: String,
+    controller: LinerAppController,
+    onDismiss: () -> Unit,
+) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
+    var draft by remember { mutableStateOf(currentUsername) }
+    var available by remember { mutableStateOf<Boolean?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(draft) {
+        val clean = draft.trim().lowercase()
+        if (clean.equals(currentUsername, ignoreCase = true) || !Regex("^[a-z0-9_]{3,30}$").matches(clean)) {
+            available = null
+            return@LaunchedEffect
+        }
+        delay(350L)
+        available = controller.checkUsernameAvailable(clean)
+    }
+
+    LinerDialog(onDismiss = { if (!busy) onDismiss() }, title = "Change Username") {
+        LinerTextInput(
+            value = draft,
+            onValueChange = {
+                draft = it.lowercase().filter { ch -> ch in 'a'..'z' || ch in '0'..'9' || ch == '_' }
+                errorMsg = null
+            },
+            placeholder = "New username (3-30 chars)",
+            isError = available == false || errorMsg != null,
+        )
+        if (available != null) {
+            Spacer(Modifier.height(6.dp))
+            BasicText(
+                text = if (available == true) "@$draft is available" else "@$draft is already taken",
+                style = typo.caption.copy(color = if (available == true) Color(0xFF22C55E) else colors.accentPrimary),
+            )
+        }
+        if (errorMsg != null) {
+            Spacer(Modifier.height(6.dp))
+            BasicText(errorMsg!!, style = typo.caption.copy(color = colors.accentPrimary))
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            LinerButton(
+                onClick = onDismiss,
+                variant = LinerButtonVariant.SECONDARY,
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) { BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary)) }
+            LinerButton(
+                onClick = {
+                    val clean = draft.trim().lowercase()
+                    if (!Regex("^[a-z0-9_]{3,30}$").matches(clean)) {
+                        errorMsg = "Username must be 3-30 lowercase letters, numbers, or underscores."
+                        return@LinerButton
+                    }
+                    if (clean.equals(currentUsername, ignoreCase = true)) {
+                        onDismiss()
+                        return@LinerButton
+                    }
+                    busy = true
+                    errorMsg = null
+                    controller.changeUsername(clean) { err ->
+                        busy = false
+                        if (err == null) onDismiss() else errorMsg = err
+                    }
+                },
+                enabled = !busy && available != false,
+                modifier = Modifier.weight(1f),
+            ) {
+                BasicText(if (busy) "Saving..." else "Save", style = typo.label.copy(color = colors.btnPrimaryText, fontWeight = FontWeight.SemiBold))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChangeEmailDialog(
+    currentEmail: String,
+    controller: LinerAppController,
+    onDismiss: () -> Unit,
+) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
+    val emailRegex = remember { Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$") }
+    var newEmail by remember { mutableStateOf("") }
+    var currentPassword by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    LinerDialog(onDismiss = { if (!busy) onDismiss() }, title = "Change Email") {
+        BasicText("Current: $currentEmail", style = typo.caption.copy(color = colors.textTertiary))
+        Spacer(Modifier.height(10.dp))
+        LinerTextInput(
+            value = newEmail,
+            onValueChange = { newEmail = it; errorMsg = null },
+            placeholder = "New email address",
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+        )
+        Spacer(Modifier.height(10.dp))
+        LinerTextInput(
+            value = currentPassword,
+            onValueChange = { currentPassword = it; errorMsg = null },
+            placeholder = "Current password",
+            visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            trailing = {
+                LinerIconButton(
+                    icon = if (showPassword) LinerIcon.EYE_OFF else LinerIcon.EYE,
+                    onClick = { showPassword = !showPassword },
+                    size = 28.dp,
+                    iconSize = 16.dp,
+                )
+            },
+        )
+        if (errorMsg != null) {
+            Spacer(Modifier.height(8.dp))
+            BasicText(errorMsg!!, style = typo.caption.copy(color = colors.accentPrimary))
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            LinerButton(
+                onClick = onDismiss,
+                variant = LinerButtonVariant.SECONDARY,
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) { BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary)) }
+            LinerButton(
+                onClick = {
+                    val trimmed = newEmail.trim()
+                    if (!emailRegex.matches(trimmed)) {
+                        errorMsg = "Please enter a valid email address."
+                        return@LinerButton
+                    }
+                    if (trimmed.equals(currentEmail, ignoreCase = true)) {
+                        errorMsg = "New email must differ from your current email."
+                        return@LinerButton
+                    }
+                    if (currentPassword.isBlank()) {
+                        errorMsg = "Current password is required."
+                        return@LinerButton
+                    }
+                    busy = true
+                    errorMsg = null
+                    controller.changeEmail(trimmed, currentPassword) { err ->
+                        busy = false
+                        if (err == null) onDismiss() else errorMsg = err
+                    }
+                },
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) {
+                BasicText(if (busy) "Saving..." else "Update Email", style = typo.label.copy(color = colors.btnPrimaryText, fontWeight = FontWeight.SemiBold))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChangePasswordDialog(
+    hasPassword: Boolean,
+    email: String,
+    controller: LinerAppController,
+    onDismiss: () -> Unit,
+) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
+    var currentPassword by remember { mutableStateOf("") }
+    var newPassword by remember { mutableStateOf("") }
+    var repeatPassword by remember { mutableStateOf("") }
+    var signOutOthers by remember { mutableStateOf(true) }
+    var showPasswords by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var resetMessage by remember { mutableStateOf<String?>(null) }
+
+    val visual = if (showPasswords) VisualTransformation.None else PasswordVisualTransformation()
+
+    LinerDialog(
+        onDismiss = { if (!busy) onDismiss() },
+        title = if (hasPassword) "Change Password" else "Set Password",
+    ) {
+        if (hasPassword) {
+            LinerTextInput(
+                value = currentPassword,
+                onValueChange = { currentPassword = it; errorMsg = null },
+                placeholder = "Current password",
+                visualTransformation = visual,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                trailing = {
+                    LinerIconButton(
+                        icon = if (showPasswords) LinerIcon.EYE_OFF else LinerIcon.EYE,
+                        onClick = { showPasswords = !showPasswords },
+                        size = 28.dp,
+                        iconSize = 16.dp,
+                    )
+                },
+            )
+            Spacer(Modifier.height(6.dp))
+            if (resetMessage != null) {
+                BasicText(resetMessage!!, style = typo.caption.copy(color = Color(0xFF22C55E)))
+            } else {
+                BasicText(
+                    "Forgot password? Send recovery link",
+                    style = typo.caption.copy(color = colors.textTertiary, fontWeight = FontWeight.Medium),
+                    modifier = Modifier.clickable(enabled = !busy) {
+                        controller.requestPasswordReset(email) { mins, err ->
+                            resetMessage = if (mins != null) "Recovery link sent to $email (valid $mins min)." else err
+                        }
+                    },
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+        LinerTextInput(
+            value = newPassword,
+            onValueChange = { newPassword = it; errorMsg = null },
+            placeholder = "New password (min 8 characters)",
+            visualTransformation = visual,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        )
+        Spacer(Modifier.height(10.dp))
+        LinerTextInput(
+            value = repeatPassword,
+            onValueChange = { repeatPassword = it; errorMsg = null },
+            placeholder = "Confirm new password",
+            visualTransformation = visual,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        )
+        Spacer(Modifier.height(12.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(LinerRadii.Control))
+                .background(colors.fill)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BasicText(
+                "Sign out other sessions",
+                style = typo.body.copy(color = colors.textPrimary, fontWeight = FontWeight.Medium),
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+            )
+            LinerToggleSwitch(checked = signOutOthers, onCheckedChange = { signOutOthers = it })
+        }
+        if (errorMsg != null) {
+            Spacer(Modifier.height(8.dp))
+            BasicText(errorMsg!!, style = typo.caption.copy(color = colors.accentPrimary))
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            LinerButton(
+                onClick = onDismiss,
+                variant = LinerButtonVariant.SECONDARY,
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) { BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary)) }
+            LinerButton(
+                onClick = {
+                    if (hasPassword && currentPassword.isBlank()) {
+                        errorMsg = "Enter your current password."
+                        return@LinerButton
+                    }
+                    if (newPassword.length < 8) {
+                        errorMsg = "Password must be at least 8 characters."
+                        return@LinerButton
+                    }
+                    if (newPassword != repeatPassword) {
+                        errorMsg = "Passwords do not match."
+                        return@LinerButton
+                    }
+                    busy = true
+                    errorMsg = null
+                    controller.changePassword(
+                        currentPassword = if (hasPassword) currentPassword else null,
+                        newPassword = newPassword,
+                        signOutOtherSessions = signOutOthers,
+                    ) { err ->
+                        busy = false
+                        if (err == null) onDismiss() else errorMsg = err
+                    }
+                },
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) {
+                BasicText(
+                    if (busy) "Saving..." else if (hasPassword) "Update" else "Set Password",
+                    style = typo.label.copy(color = colors.btnPrimaryText, fontWeight = FontWeight.SemiBold),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeleteAccountDialog(
+    hasPassword: Boolean,
+    handle: String,
+    controller: LinerAppController,
+    onDismiss: () -> Unit,
+) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
+    var input by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    val ready = if (hasPassword) {
+        input.isNotEmpty()
+    } else {
+        input.trim().removePrefix("@").equals(handle.removePrefix("@"), ignoreCase = true)
+    }
+
+    LinerDialog(onDismiss = { if (!busy) onDismiss() }, title = "Delete Account") {
+        BasicText(
+            text = "This permanently deletes your Liner account, playlists, likes, and history.",
+            style = typo.body.copy(color = colors.textSecondary),
+        )
+        Spacer(Modifier.height(12.dp))
+        LinerTextInput(
+            value = input,
+            onValueChange = { input = it; errorMsg = null },
+            placeholder = if (hasPassword) "Enter current password" else "Type $handle to confirm",
+            visualTransformation = if (hasPassword) PasswordVisualTransformation() else VisualTransformation.None,
+            keyboardOptions = KeyboardOptions(keyboardType = if (hasPassword) KeyboardType.Password else KeyboardType.Text),
+            isError = errorMsg != null,
+        )
+        if (errorMsg != null) {
+            Spacer(Modifier.height(8.dp))
+            BasicText(errorMsg!!, style = typo.caption.copy(color = colors.accentPrimary))
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            LinerButton(
+                onClick = onDismiss,
+                variant = LinerButtonVariant.SECONDARY,
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) { BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary)) }
+            LinerButton(
+                onClick = {
+                    if (!ready || busy) return@LinerButton
+                    busy = true
+                    errorMsg = null
+                    controller.deleteAccount(
+                        password = if (hasPassword) input else null,
+                        confirmation = if (hasPassword) null else input.trim(),
+                    ) { err ->
+                        busy = false
+                        if (err == null) onDismiss() else errorMsg = err
+                    }
+                },
+                variant = LinerButtonVariant.DANGER,
+                enabled = ready && !busy,
+                modifier = Modifier.weight(1f),
+            ) {
+                BasicText(if (busy) "Deleting..." else "Delete", style = typo.label.copy(color = colors.accentPrimary, fontWeight = FontWeight.SemiBold))
             }
         }
     }

@@ -5,6 +5,7 @@ import com.tryliner.mobile.core.model.*
 import com.tryliner.mobile.core.network.LinerApiClient
 import com.tryliner.mobile.core.network.LinerApiException
 import com.tryliner.mobile.core.player.AudioMath
+import com.tryliner.mobile.core.storage.ImageUploadEncoder
 import com.tryliner.mobile.core.storage.SearchHistoryEntity
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -14,6 +15,7 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.time.Instant
 
 sealed interface AppRoute {
     data object Home : AppRoute
@@ -81,6 +83,34 @@ data class ToastMessage(
     val isError: Boolean = false,
 )
 
+sealed interface PendingOAuthState {
+    val provider: String
+    val attemptId: String
+    val secret: String
+
+    data class Waiting(
+        override val provider: String,
+        override val attemptId: String,
+        override val secret: String,
+    ) : PendingOAuthState
+
+    data class LinkRequired(
+        override val provider: String,
+        override val attemptId: String,
+        override val secret: String,
+        val email: String,
+        val hasPassword: Boolean,
+        val canTakeOver: Boolean,
+    ) : PendingOAuthState
+
+    data class EmailRequired(
+        override val provider: String,
+        override val attemptId: String,
+        override val secret: String,
+        val emailHint: String?,
+    ) : PendingOAuthState
+}
+
 /**
  * Coordinates all application-level flows, navigation backstack, Auth/OAuth, Library/Home/Search/Social/Settings
  * state, and deep links (`liner://`).
@@ -147,6 +177,12 @@ class LinerAppController(
     private val _toast = MutableStateFlow<ToastMessage?>(null)
     val toast: StateFlow<ToastMessage?> = _toast.asStateFlow()
 
+    private val _pendingOAuth = MutableStateFlow<PendingOAuthState?>(null)
+    val pendingOAuth: StateFlow<PendingOAuthState?> = _pendingOAuth.asStateFlow()
+
+    private val _connectingProvider = MutableStateFlow<String?>(null)
+    val connectingProvider: StateFlow<String?> = _connectingProvider.asStateFlow()
+
     private val _storageUsage = MutableStateFlow(StorageUsageBreakdown())
     val storageUsage: StateFlow<StorageUsageBreakdown> = _storageUsage.asStateFlow()
 
@@ -179,6 +215,7 @@ class LinerAppController(
     private var searchJob: Job? = null
     private var toastJob: Job? = null
     private var oauthPollJob: Job? = null
+    private var connectionPollJob: Job? = null
 
     init {
         scope.launch {
@@ -215,6 +252,7 @@ class LinerAppController(
                 if (auth != null) {
                     _guestMode.value = false
                     oauthPollJob?.cancel()
+                    _pendingOAuth.value = null
                     container.apiClient.refreshEdgeKey()
                     container.realtimeClient.start()
                     refreshHome()
@@ -276,6 +314,7 @@ class LinerAppController(
 
     fun startOAuthSignIn(provider: String, onOpenUrl: (String) -> Unit) {
         oauthPollJob?.cancel()
+        _pendingOAuth.value = null
         oauthPollJob = scope.launch {
             try {
                 val rawSecret = ByteArray(32).also { SecureRandom().nextBytes(it) }
@@ -285,39 +324,338 @@ class LinerAppController(
                     .joinToString("") { "%02x".format(it) }
 
                 val start = endpoints.startProviderSignIn(provider, secretHash)
+                _pendingOAuth.value = PendingOAuthState.Waiting(provider, start.attemptId, secret)
                 onOpenUrl(start.authorizeUrl)
 
-                // Poll attempt until completed or expired (up to 3 minutes)
-                repeat(90) {
+                // Poll attempt until completed or expired (up to 10 minutes, matching desktop WAIT_LIMIT_MS)
+                repeat(300) {
                     delay(2_000L)
-                    val attempt = runCatching {
+                    if (_pendingOAuth.value !is PendingOAuthState.Waiting) return@launch
+                    val attempt = try {
                         endpoints.claimProviderSignIn(start.attemptId, secret)
-                    }.getOrNull() ?: return@repeat
+                    } catch (e: LinerApiException) {
+                        if (e.statusCode > 0) {
+                            _pendingOAuth.value = null
+                            showToast(oauthErrorMessage(e, provider), isError = true)
+                            return@launch
+                        }
+                        return@repeat
+                    } catch (_: Exception) {
+                        return@repeat
+                    }
 
                     if (attempt.tokens != null || attempt.status == "signed_in") {
+                        _pendingOAuth.value = null
                         showToast("Signed in with ${provider.replaceFirstChar { it.uppercase() }}")
                         return@launch
                     }
                     when (attempt.status) {
+                        "pending" -> Unit
                         "failed" -> {
+                            _pendingOAuth.value = null
                             val why = attempt.reason ?: "failed"
                             showToast("OAuth sign-in $why", isError = true)
                             return@launch
                         }
                         "link_required" -> {
-                            val email = attempt.link?.email ?: attempt.emailHint ?: "your account"
-                            showToast("Sign in with email ($email) first to link $provider", isError = true)
+                            val link = attempt.link
+                            if (link != null) {
+                                _pendingOAuth.value = PendingOAuthState.LinkRequired(
+                                    provider = provider,
+                                    attemptId = start.attemptId,
+                                    secret = secret,
+                                    email = link.email.ifBlank { attempt.emailHint.orEmpty() },
+                                    hasPassword = link.hasPassword,
+                                    canTakeOver = link.canTakeOver,
+                                )
+                            } else {
+                                _pendingOAuth.value = null
+                                showToast("Account link failed — please try again", isError = true)
+                            }
                             return@launch
                         }
                         "email_required" -> {
-                            showToast("Account setup requires email — please finish via Sign Up", isError = true)
+                            _pendingOAuth.value = PendingOAuthState.EmailRequired(
+                                provider = provider,
+                                attemptId = start.attemptId,
+                                secret = secret,
+                                emailHint = attempt.emailHint,
+                            )
                             return@launch
                         }
                     }
                 }
+                if (_pendingOAuth.value is PendingOAuthState.Waiting) {
+                    _pendingOAuth.value = null
+                    showToast("Sign-in session expired. Please try again.", isError = true)
+                }
             } catch (e: Exception) {
-                showToast(e.message ?: "OAuth sign-in unavailable", isError = true)
+                _pendingOAuth.value = null
+                showToast(oauthErrorMessage(e, provider), isError = true)
             }
+        }
+    }
+
+    fun connectOAuthAccount(
+        password: String? = null,
+        takeOver: Boolean = false,
+        onError: (String?) -> Unit,
+    ) {
+        val state = _pendingOAuth.value as? PendingOAuthState.LinkRequired ?: run {
+            onError("Sign-in session expired. Please try again.")
+            return
+        }
+        scope.launch {
+            try {
+                endpoints.connectProviderSignIn(
+                    attemptId = state.attemptId,
+                    secret = state.secret,
+                    password = if (takeOver) null else password,
+                    takeOver = if (takeOver) true else null,
+                )
+                _pendingOAuth.value = null
+                onError(null)
+                showToast("Linked ${state.provider.replaceFirstChar { it.uppercase() }} account")
+            } catch (e: Exception) {
+                onError(oauthErrorMessage(e, state.provider))
+            }
+        }
+    }
+
+    fun finishOAuthSignUp(
+        email: String,
+        onError: (String?) -> Unit,
+    ) {
+        val state = _pendingOAuth.value as? PendingOAuthState.EmailRequired ?: run {
+            onError("Sign-in session expired. Please try again.")
+            return
+        }
+        scope.launch {
+            try {
+                endpoints.finishProviderSignUp(
+                    attemptId = state.attemptId,
+                    secret = state.secret,
+                    email = email.trim(),
+                )
+                _pendingOAuth.value = null
+                onError(null)
+                showToast("Account created with ${state.provider.replaceFirstChar { it.uppercase() }}")
+            } catch (e: LinerApiException) {
+                if (e.code == "EMAIL_ALREADY_USED") {
+                    val next = runCatching {
+                        endpoints.claimProviderSignIn(state.attemptId, state.secret)
+                    }.getOrNull()
+                    if (next?.status == "link_required" && next.link != null) {
+                        _pendingOAuth.value = PendingOAuthState.LinkRequired(
+                            provider = state.provider,
+                            attemptId = state.attemptId,
+                            secret = state.secret,
+                            email = next.link.email.ifBlank { email.trim() },
+                            hasPassword = next.link.hasPassword,
+                            canTakeOver = next.link.canTakeOver,
+                        )
+                        onError(null)
+                        return@launch
+                    }
+                }
+                onError(oauthErrorMessage(e, state.provider))
+            } catch (e: Exception) {
+                onError(oauthErrorMessage(e, state.provider))
+            }
+        }
+    }
+
+    fun cancelOAuthSignIn() {
+        oauthPollJob?.cancel()
+        oauthPollJob = null
+        _pendingOAuth.value = null
+    }
+
+    private fun oauthErrorMessage(error: Throwable, provider: String): String {
+        val label = provider.replaceFirstChar { it.uppercase() }
+        if (error is LinerApiException) {
+            return when (error.code) {
+                "WRONG_PASSWORD" -> "Incorrect password. Please try again."
+                "PASSWORD_CHECKS_LIMITED" -> "Too many password attempts. Try again later."
+                "ATTEMPT_NOT_FOUND" -> "Sign-in session expired. Please start again."
+                "PROVIDER_ACCOUNT_TAKEN" -> "This $label account is already linked to another Liner user."
+                "PROVIDER_NOT_CONFIGURED" -> "$label sign-in is currently unavailable."
+                "ACCOUNT_BLOCKED" -> "This account is currently blocked."
+                "INVALID_INPUT" -> "Enter a valid email address."
+                "NETWORK_ACCOUNT_LIMIT" -> "Account creation limit reached for this network."
+                else -> if (error.statusCode == 0) "Network error — check your connection." else error.message
+            }
+        }
+        return error.message ?: "OAuth sign-in unavailable"
+    }
+
+    private fun updateSessionUser(transform: (AuthUser) -> AuthUser) {
+        val current = container.apiClient.currentSession() ?: return
+        container.apiClient.setSession(current.copy(user = transform(current.user)))
+    }
+
+    // ---- Account Management ----
+
+    fun changeUsername(username: String, onResult: (String?) -> Unit) {
+        scope.launch {
+            runCatching { endpoints.changeUsername(username) }
+                .onSuccess { updated ->
+                    updateSessionUser { updated }
+                    showToast("Username updated to @${updated.username ?: username.trim().lowercase()}")
+                    onResult(null)
+                }
+                .onFailure { err ->
+                    val msg = if (err is LinerApiException) {
+                        when (err.code) {
+                            "USERNAME_TAKEN" -> "That username is already taken."
+                            "INVALID_USERNAME" -> "Username must be 3-30 lowercase letters, numbers, or underscores."
+                            else -> err.message
+                        }
+                    } else {
+                        err.message ?: "Could not update username"
+                    }
+                    onResult(msg)
+                }
+        }
+    }
+
+    fun changeEmail(email: String, password: String, onResult: (String?) -> Unit) {
+        scope.launch {
+            runCatching { endpoints.changeEmail(email.trim(), password) }
+                .onSuccess { updated ->
+                    updateSessionUser { updated }
+                    showToast("Email updated")
+                    onResult(null)
+                }
+                .onFailure { err ->
+                    val msg = if (err is LinerApiException) {
+                        when (err.code) {
+                            "WRONG_PASSWORD" -> "Current password is incorrect."
+                            "EMAIL_ALREADY_USED" -> "That email is already linked to another account."
+                            "INVALID_INPUT" -> "Please enter a valid email address."
+                            else -> err.message
+                        }
+                    } else {
+                        err.message ?: "Could not update email"
+                    }
+                    onResult(msg)
+                }
+        }
+    }
+
+    fun changePassword(
+        currentPassword: String?,
+        newPassword: String,
+        signOutOtherSessions: Boolean,
+        onResult: (String?) -> Unit,
+    ) {
+        scope.launch {
+            runCatching { endpoints.changePassword(currentPassword, newPassword, signOutOtherSessions) }
+                .onSuccess {
+                    updateSessionUser {
+                        it.copy(hasPassword = true, passwordChangedAt = Instant.now().toString())
+                    }
+                    refreshSocial()
+                    showToast(if (currentPassword == null) "Password set" else "Password updated")
+                    onResult(null)
+                }
+                .onFailure { err ->
+                    val msg = if (err is LinerApiException) {
+                        when (err.code) {
+                            "WRONG_PASSWORD" -> "Current password is incorrect."
+                            "PASSWORD_CHECKS_LIMITED" -> "Too many attempts. Try again later."
+                            else -> err.message
+                        }
+                    } else {
+                        err.message ?: "Could not update password"
+                    }
+                    onResult(msg)
+                }
+        }
+    }
+
+    fun connectAccount(provider: String, onOpenUrl: (String) -> Unit) {
+        connectionPollJob?.cancel()
+        connectionPollJob = scope.launch {
+            val label = provider.replaceFirstChar { it.uppercase() }
+            try {
+                _connectingProvider.value = provider
+                val auth = endpoints.connectAccount(provider)
+                onOpenUrl(auth.authorizeUrl)
+                repeat(150) {
+                    delay(2_000L)
+                    if (_connectingProvider.value != provider) return@launch
+                    val items = runCatching { endpoints.fetchConnections().items }.getOrNull() ?: return@repeat
+                    _social.update { it.copy(connections = items) }
+                    if (items.find { it.provider == provider }?.account != null) {
+                        _connectingProvider.value = null
+                        showToast("Connected $label")
+                        return@launch
+                    }
+                }
+                if (_connectingProvider.value == provider) {
+                    _connectingProvider.value = null
+                    showToast("$label connection timed out", isError = true)
+                }
+            } catch (e: Exception) {
+                _connectingProvider.value = null
+                val msg = if (e is LinerApiException && e.code == "PROVIDER_NOT_CONFIGURED") {
+                    "$label connection is currently unavailable"
+                } else {
+                    e.message ?: "Could not connect $label"
+                }
+                showToast(msg, isError = true)
+            }
+        }
+    }
+
+    fun cancelConnectAccount() {
+        connectionPollJob?.cancel()
+        connectionPollJob = null
+        _connectingProvider.value = null
+    }
+
+    fun disconnectAccount(provider: String, onResult: (String?) -> Unit = {}) {
+        scope.launch {
+            val label = provider.replaceFirstChar { it.uppercase() }
+            runCatching { endpoints.disconnectAccount(provider) }
+                .onSuccess {
+                    refreshSocial()
+                    showToast("Disconnected $label")
+                    onResult(null)
+                }
+                .onFailure { err ->
+                    val msg = if (err is LinerApiException && err.code == "LAST_SIGN_IN_METHOD") {
+                        "Set a password or link another account before disconnecting $label."
+                    } else {
+                        err.message ?: "Could not disconnect $label"
+                    }
+                    showToast(msg, isError = true)
+                    onResult(msg)
+                }
+        }
+    }
+
+    fun deleteAccount(password: String? = null, confirmation: String? = null, onResult: (String?) -> Unit) {
+        scope.launch {
+            runCatching { endpoints.deleteAccount(password = password, confirmation = confirmation) }
+                .onSuccess {
+                    container.playerEngine.pause()
+                    container.apiClient.setSession(null)
+                    _guestMode.value = false
+                    _backStack.value = listOf(AppRoute.Home)
+                    _fullscreenPlayerOpen.value = false
+                    showToast("Account deleted")
+                    onResult(null)
+                }
+                .onFailure { err ->
+                    val msg = if (err is LinerApiException && err.code == "WRONG_PASSWORD") {
+                        "Current password is incorrect."
+                    } else {
+                        err.message ?: "Could not delete account"
+                    }
+                    onResult(msg)
+                }
         }
     }
 
@@ -695,6 +1033,108 @@ class LinerAppController(
         }
     }
 
+    fun movePlaylistItem(
+        playlistId: String,
+        itemId: String,
+        beforeItemId: String?,
+        revision: Int,
+        onResult: (UserPlaylist?, String?) -> Unit,
+    ) {
+        scope.launch {
+            try {
+                val updated = endpoints.movePlaylistItem(playlistId, itemId, beforeItemId, revision)
+                _library.update { st ->
+                    st.copy(playlists = st.playlists.map { if (it.id == playlistId) updated else it })
+                }
+                onResult(updated, null)
+            } catch (e: Exception) {
+                val msg = if (e is LinerApiException && e.statusCode == 409) {
+                    "Playlist changed elsewhere — refreshing order"
+                } else {
+                    e.message ?: "Could not reorder track"
+                }
+                showToast(msg, isError = true)
+                onResult(null, msg)
+            }
+        }
+    }
+
+    fun uploadPlaylistCover(
+        playlistId: String,
+        uri: Uri,
+        onResult: (UserPlaylist?, String?) -> Unit = { _, _ -> },
+    ) {
+        scope.launch {
+            try {
+                val encoded = ImageUploadEncoder.encodeSquareWebpFromUri(container.context, uri)
+                val updated = endpoints.uploadPlaylistCover(playlistId, encoded.bytes, encoded.contentType)
+                _library.update { st ->
+                    st.copy(playlists = st.playlists.map { if (it.id == playlistId) updated else it })
+                }
+                showToast("Playlist cover updated")
+                onResult(updated, null)
+            } catch (e: Exception) {
+                val msg = e.message ?: "Could not upload playlist cover"
+                showToast(msg, isError = true)
+                onResult(null, msg)
+            }
+        }
+    }
+
+    fun removePlaylistCover(
+        playlistId: String,
+        onResult: (UserPlaylist?, String?) -> Unit = { _, _ -> },
+    ) {
+        scope.launch {
+            try {
+                val updated = endpoints.removePlaylistCover(playlistId)
+                _library.update { st ->
+                    st.copy(playlists = st.playlists.map { if (it.id == playlistId) updated else it })
+                }
+                showToast("Playlist cover removed")
+                onResult(updated, null)
+            } catch (e: Exception) {
+                val msg = e.message ?: "Could not remove playlist cover"
+                showToast(msg, isError = true)
+                onResult(null, msg)
+            }
+        }
+    }
+
+    fun uploadProfileAvatar(
+        uri: Uri,
+        onResult: (String?, String?) -> Unit = { _, _ -> },
+    ) {
+        scope.launch {
+            try {
+                val encoded = ImageUploadEncoder.encodeSquareWebpFromUri(container.context, uri)
+                val image = endpoints.uploadProfileAvatar(encoded.bytes, encoded.contentType)
+                updateSessionUser { it.copy(avatarUrl = image.url) }
+                showToast("Avatar updated")
+                onResult(image.url, null)
+            } catch (e: Exception) {
+                val msg = e.message ?: "Could not upload avatar"
+                showToast(msg, isError = true)
+                onResult(null, msg)
+            }
+        }
+    }
+
+    fun removeProfileAvatar(onResult: (Boolean) -> Unit = {}) {
+        scope.launch {
+            runCatching { endpoints.removeMedia("avatar") }
+                .onSuccess {
+                    updateSessionUser { it.copy(avatarUrl = null) }
+                    showToast("Avatar removed")
+                    onResult(true)
+                }
+                .onFailure {
+                    showToast(it.message ?: "Could not remove avatar", isError = true)
+                    onResult(false)
+                }
+        }
+    }
+
     fun deletePlaylist(playlistId: String, onDeleted: () -> Unit = { navigateBack() }) {
         scope.launch {
             try {
@@ -1014,14 +1454,42 @@ class LinerAppController(
     fun markAllNotificationsRead() {
         scope.launch {
             runCatching { endpoints.markAllNotificationsRead() }
-            _social.update { it.copy(unreadNotifications = 0) }
+            val now = Instant.now().toString()
+            _social.update { st ->
+                st.copy(
+                    notifications = st.notifications.map { if (it.readAt == null) it.copy(readAt = now) else it },
+                    unreadNotifications = 0,
+                )
+            }
+        }
+    }
+
+    fun markNotificationRead(id: String) {
+        scope.launch {
+            val target = _social.value.notifications.find { it.id == id }
+            val wasUnread = target != null && target.readAt == null
+            runCatching { endpoints.markNotificationRead(id) }
+            val now = Instant.now().toString()
+            _social.update { st ->
+                st.copy(
+                    notifications = st.notifications.map { if (it.id == id) it.copy(readAt = now) else it },
+                    unreadNotifications = if (wasUnread) (st.unreadNotifications - 1).coerceAtLeast(0) else st.unreadNotifications,
+                )
+            }
         }
     }
 
     fun dismissNotification(id: String) {
         scope.launch {
+            val target = _social.value.notifications.find { it.id == id }
+            val wasUnread = target != null && target.readAt == null
             runCatching { endpoints.dismissNotification(id) }
-            _social.update { st -> st.copy(notifications = st.notifications.filterNot { it.id == id }) }
+            _social.update { st ->
+                st.copy(
+                    notifications = st.notifications.filterNot { it.id == id },
+                    unreadNotifications = if (wasUnread) (st.unreadNotifications - 1).coerceAtLeast(0) else st.unreadNotifications,
+                )
+            }
         }
     }
 

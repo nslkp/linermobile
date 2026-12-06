@@ -1,6 +1,9 @@
 package com.tryliner.mobile.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -30,6 +33,7 @@ import com.tryliner.mobile.ui.icons.LinerVectorIcon
 import com.tryliner.mobile.ui.icons.PlayPauseMorphIcon
 import com.tryliner.mobile.ui.theme.LinerRadii
 import com.tryliner.mobile.ui.theme.LinerTheme
+import kotlinx.coroutines.launch
 
 @Composable
 fun UserPlaylistDetailScreen(
@@ -49,6 +53,31 @@ fun UserPlaylistDetailScreen(
     var error by remember(playlistId) { mutableStateOf<String?>(null) }
     var searchFilter by remember { mutableStateOf("") }
     var editOpen by remember { mutableStateOf(false) }
+    var reorderMode by remember(playlistId) { mutableStateOf(false) }
+    var reordering by remember(playlistId) { mutableStateOf(false) }
+    var uploadingCover by remember(playlistId) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    val coverPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent(),
+    ) { uri ->
+        if (uri != null) {
+            uploadingCover = true
+            controller.uploadPlaylistCover(playlistId, uri) { updated, _ ->
+                uploadingCover = false
+                if (updated != null) {
+                    details = details?.copy(playlist = updated)
+                }
+            }
+        }
+    }
+
+    fun reloadPlaylist() {
+        scope.launch {
+            runCatching { controller.container.endpoints.readUserPlaylist(playlistId).first }
+                .onSuccess { if (it != null) details = it }
+        }
+    }
 
     LaunchedEffect(playlistId) {
         loading = true
@@ -69,6 +98,38 @@ fun UserPlaylistDetailScreen(
         }
     }
     val isOwner = pl != null && session?.user?.id == pl.ownerId
+    val canReorder = isOwner && searchFilter.isBlank() && items.size > 1
+
+    fun performMove(fromIndex: Int, toIndex: Int) {
+        val currentDetails = details ?: return
+        val currentItems = currentDetails.items
+        if (reordering || fromIndex !in currentItems.indices || toIndex !in currentItems.indices || fromIndex == toIndex) {
+            return
+        }
+        val movedItem = currentItems[fromIndex]
+        val beforeItemId = PlaylistReorderMath.computeBeforeItemId(
+            itemIds = currentItems.map { it.id },
+            fromIndex = fromIndex,
+            toIndex = toIndex,
+        )
+        val optimisticItems = PlaylistReorderMath.moveItem(currentItems, fromIndex, toIndex)
+        details = currentDetails.copy(items = optimisticItems)
+        reordering = true
+        controller.movePlaylistItem(
+            playlistId = playlistId,
+            itemId = movedItem.id,
+            beforeItemId = beforeItemId,
+            revision = currentDetails.playlist.revision,
+        ) { updatedPlaylist, err ->
+            reordering = false
+            if (updatedPlaylist != null) {
+                details = details?.copy(playlist = updatedPlaylist)
+            } else {
+                details = currentDetails
+                if (err != null) reloadPlaylist()
+            }
+        }
+    }
 
     EntityScaffold(
         coverUrl = pl?.coverUrl ?: pl?.coverUrls?.firstOrNull() ?: tracks.firstOrNull()?.coverUrl,
@@ -111,6 +172,23 @@ fun UserPlaylistDetailScreen(
             }
             if (isOwner) {
                 LinerIconButton(
+                    icon = LinerIcon.IMAGE,
+                    onClick = { if (!uploadingCover) coverPicker.launch("image/*") },
+                    containerColor = colors.fill,
+                    tint = if (uploadingCover) colors.accentBrandText else colors.textPrimary,
+                )
+                if (items.size > 1) {
+                    LinerIconButton(
+                        icon = LinerIcon.REORDER,
+                        onClick = {
+                            if (searchFilter.isNotBlank()) searchFilter = ""
+                            reorderMode = !reorderMode
+                        },
+                        containerColor = if (reorderMode) colors.btnPrimaryBg else colors.fill,
+                        tint = if (reorderMode) colors.btnPrimaryText else colors.textPrimary,
+                    )
+                }
+                LinerIconButton(
                     icon = LinerIcon.EDIT,
                     onClick = { editOpen = true },
                     containerColor = colors.fill,
@@ -126,11 +204,53 @@ fun UserPlaylistDetailScreen(
             }
         },
         content = {
+            if (uploadingCover) {
+                item(key = "pl_cover_uploading") {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(LinerRadii.Control))
+                            .background(colors.fill)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        BasicText("Uploading playlist cover...", style = typo.caption.copy(color = colors.accentBrandText))
+                    }
+                }
+            }
+            if (reorderMode && canReorder) {
+                item(key = "pl_reorder_banner") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(LinerRadii.Control))
+                            .background(colors.fill)
+                            .border(0.75.dp, colors.accentBrand.copy(alpha = 0.35f), RoundedCornerShape(LinerRadii.Control))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BasicText(
+                            text = if (reordering) "Saving track order..." else "Use arrows to reorder tracks",
+                            style = typo.caption.copy(color = colors.accentBrandText, fontWeight = FontWeight.Medium),
+                        )
+                        BasicText(
+                            text = "Done",
+                            style = typo.caption.copy(color = colors.textPrimary, fontWeight = FontWeight.SemiBold),
+                            modifier = Modifier.clickable { reorderMode = false },
+                        )
+                    }
+                }
+            }
             item(key = "pl_search") {
                 Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
                     LinerTextInput(
                         value = searchFilter,
-                        onValueChange = { searchFilter = it },
+                        onValueChange = {
+                            searchFilter = it
+                            if (it.isNotBlank()) reorderMode = false
+                        },
                         placeholder = "Search in playlist...",
                         leading = { LinerVectorIcon(LinerIcon.SEARCH, colors.textTertiary, 15.dp) },
                     )
@@ -151,16 +271,32 @@ fun UserPlaylistDetailScreen(
                         onClick = {
                             controller.playerEngine.playTrack(item.track, tracks, "playlist:$playlistId", pl?.coverUrl)
                         },
-                        onLikeClick = { controller.toggleLike(item.track) },
-                        onMoreClick = { onTrackMenu(item.track) },
+                        onLikeClick = if (reorderMode) null else ({ controller.toggleLike(item.track) }),
+                        onMoreClick = if (reorderMode) null else ({ onTrackMenu(item.track) }),
                         modifier = Modifier.weight(1f),
                     )
-                    if (isOwner) {
+                    if (reorderMode && canReorder) {
+                        LinerIconButton(
+                            icon = LinerIcon.UP,
+                            onClick = { if (!reordering && idx > 0) performMove(idx, idx - 1) },
+                            tint = if (idx > 0 && !reordering) colors.textPrimary else colors.textTertiary.copy(alpha = 0.35f),
+                            size = 30.dp,
+                            iconSize = 15.dp,
+                        )
+                        LinerIconButton(
+                            icon = LinerIcon.DOWN,
+                            onClick = { if (!reordering && idx < items.lastIndex) performMove(idx, idx + 1) },
+                            tint = if (idx < items.lastIndex && !reordering) colors.textPrimary else colors.textTertiary.copy(alpha = 0.35f),
+                            size = 30.dp,
+                            iconSize = 15.dp,
+                        )
+                    } else if (isOwner) {
                         LinerIconButton(
                             icon = LinerIcon.CLOSE,
                             onClick = {
                                 controller.removeTrackFromPlaylist(playlistId, item.id) {
                                     details = details?.copy(items = details?.items.orEmpty().filterNot { it.id == item.id })
+                                    reloadPlaylist()
                                 }
                             },
                             tint = colors.textTertiary,
@@ -174,10 +310,56 @@ fun UserPlaylistDetailScreen(
     )
 
     if (editOpen && pl != null) {
-        var newTitle by remember { mutableStateOf(pl.title) }
-        var newDesc by remember { mutableStateOf(pl.description.orEmpty()) }
-        var isPublic by remember { mutableStateOf(pl.isPublic) }
+        var newTitle by remember(pl.id, pl.title) { mutableStateOf(pl.title) }
+        var newDesc by remember(pl.id, pl.description) { mutableStateOf(pl.description.orEmpty()) }
+        var isPublic by remember(pl.id, pl.isPublic) { mutableStateOf(pl.isPublic) }
         LinerDialog(onDismiss = { editOpen = false }, title = "Edit Playlist") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                CoverImage(
+                    url = pl.coverUrl ?: pl.coverUrls.firstOrNull(),
+                    coverSigner = controller.container.coverSigner,
+                    modifier = Modifier.size(60.dp),
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    LinerButton(
+                        onClick = { coverPicker.launch("image/*") },
+                        variant = LinerButtonVariant.SECONDARY,
+                        enabled = !uploadingCover,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        BasicText(
+                            if (uploadingCover) "Uploading..." else "Upload Cover",
+                            style = typo.caption.copy(color = colors.textPrimary, fontWeight = FontWeight.Medium),
+                        )
+                    }
+                    if (!pl.coverUrl.isNullOrBlank()) {
+                        LinerButton(
+                            onClick = {
+                                uploadingCover = true
+                                controller.removePlaylistCover(pl.id) { updated, _ ->
+                                    uploadingCover = false
+                                    if (updated != null) details = details?.copy(playlist = updated)
+                                }
+                            },
+                            variant = LinerButtonVariant.GHOST,
+                            enabled = !uploadingCover,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            BasicText("Remove Cover", style = typo.caption.copy(color = colors.accentPrimary))
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
             LinerTextInput(newTitle, { newTitle = it }, "Title")
             Spacer(Modifier.height(10.dp))
             LinerTextInput(newDesc, { newDesc = it }, "Description")

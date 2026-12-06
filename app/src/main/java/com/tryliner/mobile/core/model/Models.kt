@@ -457,6 +457,51 @@ data class AddItemsResult(
     val playlist: UserPlaylist,
 )
 
+@Serializable
+data class MediaUpload(
+    val uploadId: String,
+    val url: String,
+    val method: String = "PUT",
+    val headers: Map<String, String> = emptyMap(),
+    val maxBytes: Long = 0L,
+    val expiresAt: String = "",
+)
+
+@Serializable
+data class MediaImage(
+    val kind: String = "avatar",
+    val url: String,
+    val width: Int = 0,
+    val height: Int = 0,
+    val animated: Boolean = false,
+)
+
+object PlaylistReorderMath {
+    /**
+     * Computes `beforeItemId` for `POST /v1/playlists/:playlistId/items/:itemId/move`
+     * when moving the item at [fromIndex] to [toIndex] in [itemIds].
+     * Returns `null` when moving to the end of the playlist.
+     */
+    fun computeBeforeItemId(itemIds: List<String>, fromIndex: Int, toIndex: Int): String? {
+        require(fromIndex in itemIds.indices) { "fromIndex out of bounds" }
+        require(toIndex in itemIds.indices) { "toIndex out of bounds" }
+        require(fromIndex != toIndex) { "fromIndex and toIndex must differ" }
+        return if (toIndex < fromIndex) {
+            itemIds[toIndex]
+        } else {
+            itemIds.getOrNull(toIndex + 1)
+        }
+    }
+
+    fun <T> moveItem(items: List<T>, fromIndex: Int, toIndex: Int): List<T> {
+        if (fromIndex !in items.indices || toIndex !in items.indices || fromIndex == toIndex) return items
+        val mutable = items.toMutableList()
+        val moved = mutable.removeAt(fromIndex)
+        mutable.add(toIndex, moved)
+        return mutable
+    }
+}
+
 // --- Home / Charts / Mixes / History / Wave / Radio ---
 
 @Serializable

@@ -112,88 +112,29 @@ class AudioDiskCache(
         isHls: Boolean = false,
     ): Boolean =
         withContext(Dispatchers.IO) {
-            if (isHls) return@withContext false
-            val existingCached = getCachedAudioFile(track.id)
-            val safeName = sha256Hex(track.id)
-            val dest = File(savedDir, "$safeName.${extForMime(mimeType, "opus")}")
-            val tmp = File(savedDir, "$safeName.part")
+            val existingCached = if (isHls) null else getCachedAudioFile(track.id)
+            val dest = saveOfflineFile(
+                savedDir = savedDir,
+                trackId = track.id,
+                sourceUrl = sourceUrl,
+                mimeType = mimeType,
+                headers = headers,
+                isHls = isHls,
+                existingCached = existingCached,
+                okHttpClient = okHttpClient,
+            ) ?: return@withContext false
 
-            val ok = when {
-                existingCached != null && existingCached.exists() -> {
-                    if (existingCached.canonicalFile == dest.canonicalFile && dest.length() > 0L) {
-                        true
-                    } else {
-                        runCatching {
-                            existingCached.copyTo(tmp, overwrite = true)
-                            if (dest.exists()) dest.delete()
-                            if (!tmp.renameTo(dest)) {
-                                tmp.copyTo(dest, overwrite = true)
-                                tmp.delete()
-                            }
-                            dest.exists() && dest.length() > 0L
-                        }.getOrElse {
-                            tmp.delete()
-                            false
-                        }
-                    }
-                }
-                sourceUrl.startsWith("file://") -> {
-                    runCatching {
-                        val src = File(java.net.URI(sourceUrl))
-                        if (!src.exists() || src.length() <= 0L) return@runCatching false
-                        if (src.canonicalFile == dest.canonicalFile) return@runCatching true
-                        src.copyTo(tmp, overwrite = true)
-                        if (dest.exists()) dest.delete()
-                        if (!tmp.renameTo(dest)) {
-                            tmp.copyTo(dest, overwrite = true)
-                            tmp.delete()
-                        }
-                        dest.exists() && dest.length() > 0L
-                    }.getOrElse {
-                        tmp.delete()
-                        false
-                    }
-                }
-                else -> {
-                    runCatching {
-                        val req = Request.Builder().url(sourceUrl).apply {
-                            headers.forEach { (k, v) -> header(k, v) }
-                        }.get().build()
-                        okHttpClient.newCall(req).execute().use { resp ->
-                            if (!resp.isSuccessful) return@runCatching false
-                            val body = resp.body ?: return@runCatching false
-                            body.byteStream().use { inp -> tmp.outputStream().use { inp.copyTo(it) } }
-                        }
-                        if (tmp.length() <= 0L) {
-                            tmp.delete()
-                            return@runCatching false
-                        }
-                        if (dest.exists()) dest.delete()
-                        if (!tmp.renameTo(dest)) {
-                            tmp.copyTo(dest, overwrite = true)
-                            tmp.delete()
-                        }
-                        dest.exists() && dest.length() > 0L
-                    }.getOrElse {
-                        tmp.delete()
-                        false
-                    }
-                }
-            }
-
-            if (ok) {
-                database.savedOfflineDao().upsert(
-                    SavedOfflineTrackEntity(
-                        trackId = track.id,
-                        filePath = dest.absolutePath,
-                        mimeType = mimeType,
-                        sizeBytes = dest.length(),
-                        trackJson = json.encodeToString(track),
-                        savedAtMs = System.currentTimeMillis(),
-                    ),
-                )
-            }
-            ok
+            database.savedOfflineDao().upsert(
+                SavedOfflineTrackEntity(
+                    trackId = track.id,
+                    filePath = dest.absolutePath,
+                    mimeType = mimeType,
+                    sizeBytes = dest.length(),
+                    trackJson = json.encodeToString(track),
+                    savedAtMs = System.currentTimeMillis(),
+                ),
+            )
+            true
         }
 
     suspend fun removeSavedOffline(trackId: String) = withContext(Dispatchers.IO) {
@@ -283,5 +224,109 @@ class AudioDiskCache(
     companion object {
         const val MIN_AUDIO_CACHE_BYTES = 250L * 1024L * 1024L
         const val DEFAULT_AUDIO_CACHE_BYTES = 3L * 1024L * 1024L * 1024L
+
+        internal fun extForMimeStatic(mimeType: String, codec: String): String = when {
+            mimeType.contains("webm") || codec == "opus" -> "webm"
+            mimeType.contains("mp4") || mimeType.contains("m4a") || codec == "aac" -> "m4a"
+            mimeType.contains("mpeg") || codec == "mp3" -> "mp3"
+            mimeType.contains("flac") -> "flac"
+            mimeType.contains("ogg") -> "ogg"
+            else -> "bin"
+        }
+
+        internal fun sha256HexStatic(input: String): String =
+            MessageDigest.getInstance("SHA-256")
+                .digest(input.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+
+        /**
+         * Pure file + HTTP persistence core for offline track downloads:
+         * - Rejects HLS playlists (`isHls == true` or `.m3u8` / `mpegurl` MIME)
+         * - Handles re-download idempotency cleanly when `existingCached` or `file://` source
+         *   already resolves to `dest.canonicalFile`
+         * - Writes atomically via `.part` temp file before replacing `dest`
+         */
+        internal fun saveOfflineFile(
+            savedDir: File,
+            trackId: String,
+            sourceUrl: String,
+            mimeType: String,
+            headers: Map<String, String> = emptyMap(),
+            isHls: Boolean = false,
+            existingCached: File? = null,
+            okHttpClient: OkHttpClient,
+        ): File? {
+            if (isHls || mimeType.contains("mpegurl", ignoreCase = true) || sourceUrl.contains(".m3u8", ignoreCase = true)) {
+                return null
+            }
+            savedDir.mkdirs()
+            val safeName = sha256HexStatic(trackId)
+            val dest = File(savedDir, "$safeName.${extForMimeStatic(mimeType, "opus")}")
+            val tmp = File(savedDir, "$safeName.part")
+
+            val ok = when {
+                existingCached != null && existingCached.exists() && existingCached.length() > 0L -> {
+                    if (existingCached.canonicalFile == dest.canonicalFile && dest.length() > 0L) {
+                        true
+                    } else {
+                        runCatching {
+                            existingCached.copyTo(tmp, overwrite = true)
+                            if (dest.exists()) dest.delete()
+                            if (!tmp.renameTo(dest)) {
+                                tmp.copyTo(dest, overwrite = true)
+                                tmp.delete()
+                            }
+                            dest.exists() && dest.length() > 0L
+                        }.getOrElse {
+                            tmp.delete()
+                            false
+                        }
+                    }
+                }
+                sourceUrl.startsWith("file://") -> {
+                    runCatching {
+                        val src = File(java.net.URI(sourceUrl))
+                        if (!src.exists() || src.length() <= 0L) return@runCatching false
+                        if (src.canonicalFile == dest.canonicalFile) return@runCatching true
+                        src.copyTo(tmp, overwrite = true)
+                        if (dest.exists()) dest.delete()
+                        if (!tmp.renameTo(dest)) {
+                            tmp.copyTo(dest, overwrite = true)
+                            tmp.delete()
+                        }
+                        dest.exists() && dest.length() > 0L
+                    }.getOrElse {
+                        tmp.delete()
+                        false
+                    }
+                }
+                else -> {
+                    runCatching {
+                        val req = Request.Builder().url(sourceUrl).apply {
+                            headers.forEach { (k, v) -> header(k, v) }
+                        }.get().build()
+                        okHttpClient.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful) return@runCatching false
+                            val body = resp.body ?: return@runCatching false
+                            body.byteStream().use { inp -> tmp.outputStream().use { inp.copyTo(it) } }
+                        }
+                        if (tmp.length() <= 0L) {
+                            tmp.delete()
+                            return@runCatching false
+                        }
+                        if (dest.exists()) dest.delete()
+                        if (!tmp.renameTo(dest)) {
+                            tmp.copyTo(dest, overwrite = true)
+                            tmp.delete()
+                        }
+                        dest.exists() && dest.length() > 0L
+                    }.getOrElse {
+                        tmp.delete()
+                        false
+                    }
+                }
+            }
+            return if (ok) dest else null
+        }
     }
 }

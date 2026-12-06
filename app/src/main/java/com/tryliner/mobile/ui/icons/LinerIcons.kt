@@ -72,6 +72,7 @@ enum class LinerIcon {
     VOLUME_LOW,
     VOLUME_MUTE,
     BACK,
+    UP,
     DOWN,
     CLOSE,
     PLUS,
@@ -87,6 +88,8 @@ enum class LinerIcon {
     SHARE,
     TRASH,
     EDIT,
+    IMAGE,
+    REORDER,
     EYE,
     EYE_OFF,
     SPARKLES,
@@ -292,6 +295,14 @@ fun LinerVectorIcon(
                 }
                 drawPath(p, tint, style = stroke)
             }
+            LinerIcon.UP -> {
+                val p = Path().apply {
+                    moveTo(w * 0.20f, h * 0.64f)
+                    lineTo(w * 0.50f, h * 0.34f)
+                    lineTo(w * 0.80f, h * 0.64f)
+                }
+                drawPath(p, tint, style = stroke)
+            }
             LinerIcon.DOWN -> {
                 val p = Path().apply {
                     moveTo(w * 0.20f, h * 0.36f)
@@ -403,6 +414,41 @@ fun LinerVectorIcon(
                     close()
                 }
                 drawPath(p, tint, style = stroke)
+            }
+            LinerIcon.IMAGE -> {
+                drawRoundRect(
+                    tint,
+                    Offset(w * 0.14f, h * 0.18f),
+                    Size(w * 0.72f, h * 0.64f),
+                    CornerRadius(w * 0.10f),
+                    style = stroke,
+                )
+                drawCircle(tint, w * 0.07f, Offset(w * 0.34f, h * 0.38f))
+                val p = Path().apply {
+                    moveTo(w * 0.20f, h * 0.74f)
+                    lineTo(w * 0.46f, h * 0.50f)
+                    lineTo(w * 0.60f, h * 0.64f)
+                    lineTo(w * 0.70f, h * 0.54f)
+                    lineTo(w * 0.82f, h * 0.74f)
+                }
+                drawPath(p, tint, style = thinStroke)
+            }
+            LinerIcon.REORDER -> {
+                drawLine(tint, Offset(w * 0.18f, h * 0.30f), Offset(w * 0.56f, h * 0.30f), stroke.width, StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.18f, h * 0.52f), Offset(w * 0.56f, h * 0.52f), stroke.width, StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.18f, h * 0.74f), Offset(w * 0.44f, h * 0.74f), stroke.width, StrokeCap.Round)
+                val up = Path().apply {
+                    moveTo(w * 0.64f, h * 0.40f)
+                    lineTo(w * 0.76f, h * 0.24f)
+                    lineTo(w * 0.88f, h * 0.40f)
+                }
+                val down = Path().apply {
+                    moveTo(w * 0.64f, h * 0.62f)
+                    lineTo(w * 0.76f, h * 0.78f)
+                    lineTo(w * 0.88f, h * 0.62f)
+                }
+                drawPath(up, tint, style = thinStroke)
+                drawPath(down, tint, style = thinStroke)
             }
             LinerIcon.EYE, LinerIcon.EYE_OFF -> {
                 val p = Path().apply {
