@@ -4,6 +4,7 @@ import android.net.Uri
 import com.tryliner.mobile.core.model.*
 import com.tryliner.mobile.core.network.LinerApiClient
 import com.tryliner.mobile.core.network.LinerApiException
+import com.tryliner.mobile.core.player.AudioMath
 import com.tryliner.mobile.core.storage.SearchHistoryEntity
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -11,24 +12,29 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import java.security.MessageDigest
+import java.security.SecureRandom
 
 sealed interface AppRoute {
     data object Home : AppRoute
     data object Library : AppRoute
     data object LikedSongs : AppRoute
     data class UserPlaylistDetail(val playlistId: String) : AppRoute
-    data class CatalogCollection(val id: String, val kind: String, val titleHint: String? = null, val coverHint: String? = null) : AppRoute
+    data class Album(val albumId: String) : AppRoute
+    data class CatalogPlaylist(val playlistId: String) : AppRoute
     data class ArtistDetail(val artistId: String, val nameHint: String? = null, val coverHint: String? = null) : AppRoute
     data object LocalTracks : AppRoute
     data object CachedTracks : AppRoute
     data object SavedOffline : AppRoute
     data class Profile(val userRef: String) : AppRoute
+    data object Friends : AppRoute
     data object Settings : AppRoute
 }
 
 data class HomeFeedState(
     val loading: Boolean = false,
     val loadedOnce: Boolean = false,
+    val waveStarting: Boolean = false,
     val dailyMixes: List<DailyMix> = emptyList(),
     val popularAlbums: List<PopularAlbum> = emptyList(),
     val listeningNow: List<PopularTrack> = emptyList(),
@@ -76,7 +82,7 @@ data class ToastMessage(
 )
 
 /**
- * Coordinates all application-level flows, navigation backstack, Library/Home/Search/Social/Settings
+ * Coordinates all application-level flows, navigation backstack, Auth/OAuth, Library/Home/Search/Social/Settings
  * state, and deep links (`liner://`).
  */
 class LinerAppController(
@@ -88,10 +94,18 @@ class LinerAppController(
     private val db = container.database
     private val json = LinerApiClient.DefaultJson
 
+    val playerEngine get() = container.playerEngine
+    val session: StateFlow<AuthTokens?> = container.apiClient.session
+
+    private val _guestMode = MutableStateFlow(false)
+    val guestMode: StateFlow<Boolean> = _guestMode.asStateFlow()
+
     private val _backStack = MutableStateFlow<List<AppRoute>>(listOf(AppRoute.Home))
     val backStack: StateFlow<List<AppRoute>> = _backStack.asStateFlow()
     val currentRoute: StateFlow<AppRoute> = _backStack.map { it.lastOrNull() ?: AppRoute.Home }
         .stateIn(scope, SharingStarted.Eagerly, AppRoute.Home)
+    val canGoBack: StateFlow<Boolean> = _backStack.map { it.size > 1 }
+        .stateIn(scope, SharingStarted.Eagerly, false)
 
     private val _fullscreenPlayerOpen = MutableStateFlow(false)
     val fullscreenPlayerOpen: StateFlow<Boolean> = _fullscreenPlayerOpen.asStateFlow()
@@ -99,11 +113,11 @@ class LinerAppController(
     private val _queueSheetOpen = MutableStateFlow(false)
     val queueSheetOpen: StateFlow<Boolean> = _queueSheetOpen.asStateFlow()
 
-    private val _friendsModalOpen = MutableStateFlow(false)
-    val friendsModalOpen: StateFlow<Boolean> = _friendsModalOpen.asStateFlow()
-
     private val _notificationsOpen = MutableStateFlow(false)
     val notificationsOpen: StateFlow<Boolean> = _notificationsOpen.asStateFlow()
+
+    private val _activeTrackMenu = MutableStateFlow<Track?>(null)
+    val activeTrackMenu: StateFlow<Track?> = _activeTrackMenu.asStateFlow()
 
     private val _addToPlaylistTrack = MutableStateFlow<Track?>(null)
     val addToPlaylistTrack: StateFlow<Track?> = _addToPlaylistTrack.asStateFlow()
@@ -119,6 +133,10 @@ class LinerAppController(
 
     private val _library = MutableStateFlow(LibraryState())
     val library: StateFlow<LibraryState> = _library.asStateFlow()
+    val libraryState: StateFlow<LibraryState> get() = library
+
+    val likedTrackIds: StateFlow<Set<String>> = _library.map { it.likedIds }
+        .stateIn(scope, SharingStarted.Eagerly, emptySet())
 
     private val _search = MutableStateFlow(SearchState())
     val search: StateFlow<SearchState> = _search.asStateFlow()
@@ -137,7 +155,9 @@ class LinerAppController(
 
     val cachedTracks: StateFlow<List<Track>> = db.audioCacheDao().observeAll()
         .map { entries ->
-            val meta = db.trackMetadataDao().getByIds(entries.map { it.trackId }).associateBy { it.id }
+            val meta = if (entries.isEmpty()) emptyMap() else {
+                db.trackMetadataDao().getByIds(entries.map { it.trackId }).associateBy { it.id }
+            }
             entries.mapNotNull { entry ->
                 meta[entry.trackId]?.trackJson?.let { raw ->
                     runCatching { json.decodeFromString<Track>(raw) }.getOrNull()
@@ -145,6 +165,7 @@ class LinerAppController(
             }
         }
         .stateIn(scope, SharingStarted.Eagerly, emptyList())
+    val cachedTracksResolved: StateFlow<List<Track>> get() = cachedTracks
 
     val savedOfflineTracks: StateFlow<List<Track>> = db.savedOfflineDao().observeAll()
         .map { entries ->
@@ -153,9 +174,11 @@ class LinerAppController(
             }
         }
         .stateIn(scope, SharingStarted.Eagerly, emptyList())
+    val savedOfflineTracksResolved: StateFlow<List<Track>> get() = savedOfflineTracks
 
     private var searchJob: Job? = null
     private var toastJob: Job? = null
+    private var oauthPollJob: Job? = null
 
     init {
         scope.launch {
@@ -171,7 +194,7 @@ class LinerAppController(
         }
 
         scope.launch {
-            container.realtimeClient.notifications.collect { (notif, unread) ->
+            container.realtimeClient.incomingNotifications.collect { (notif, unread) ->
                 _social.update { st ->
                     st.copy(
                         notifications = listOf(notif) + st.notifications.filterNot { it.id == notif.id },
@@ -188,19 +211,112 @@ class LinerAppController(
         }
 
         scope.launch {
-            container.apiClient.session.collect { session ->
-                if (session != null) {
+            container.apiClient.session.collect { auth ->
+                if (auth != null) {
+                    _guestMode.value = false
+                    oauthPollJob?.cancel()
                     container.apiClient.refreshEdgeKey()
-                    container.realtimeClient.connect()
+                    container.realtimeClient.start()
                     refreshHome()
                     refreshLibrary()
                     refreshSocial()
                 } else {
-                    container.realtimeClient.disconnect()
+                    container.realtimeClient.stop()
                     _home.value = HomeFeedState()
                     _library.value = LibraryState()
                     _social.value = SocialState()
                 }
+            }
+        }
+    }
+
+    // ---- Auth & Guest Mode ----
+
+    fun continueAsGuest() {
+        _guestMode.value = true
+    }
+
+    fun exitGuestMode() {
+        _guestMode.value = false
+    }
+
+    fun login(email: String, password: String, onError: (String?) -> Unit) {
+        scope.launch {
+            runCatching { endpoints.login(email, password) }
+                .onSuccess { onError(null) }
+                .onFailure { onError(it.message ?: "Sign in failed") }
+        }
+    }
+
+    fun register(
+        email: String,
+        password: String,
+        username: String,
+        displayName: String,
+        onError: (String?) -> Unit,
+    ) {
+        scope.launch {
+            runCatching { endpoints.register(email, password, username, displayName) }
+                .onSuccess { onError(null) }
+                .onFailure { onError(it.message ?: "Registration failed") }
+        }
+    }
+
+    fun requestPasswordReset(email: String, onResult: (Int?, String?) -> Unit) {
+        scope.launch {
+            runCatching { endpoints.requestPasswordReset(email) }
+                .onSuccess { res -> onResult(res.expiresInMinutes, null) }
+                .onFailure { err -> onResult(null, err.message ?: "Could not send recovery link") }
+        }
+    }
+
+    suspend fun checkUsernameAvailable(username: String): Boolean? {
+        return runCatching { endpoints.checkUsername(username).available }.getOrNull()
+    }
+
+    fun startOAuthSignIn(provider: String, onOpenUrl: (String) -> Unit) {
+        oauthPollJob?.cancel()
+        oauthPollJob = scope.launch {
+            try {
+                val rawSecret = ByteArray(32).also { SecureRandom().nextBytes(it) }
+                val secret = rawSecret.joinToString("") { "%02x".format(it) }
+                val secretHash = MessageDigest.getInstance("SHA-256")
+                    .digest(secret.toByteArray(Charsets.UTF_8))
+                    .joinToString("") { "%02x".format(it) }
+
+                val start = endpoints.startProviderSignIn(provider, secretHash)
+                onOpenUrl(start.authorizeUrl)
+
+                // Poll attempt until completed or expired (up to 3 minutes)
+                repeat(90) {
+                    delay(2_000L)
+                    val attempt = runCatching {
+                        endpoints.claimProviderSignIn(start.attemptId, secret)
+                    }.getOrNull() ?: return@repeat
+
+                    if (attempt.tokens != null || attempt.status == "signed_in") {
+                        showToast("Signed in with ${provider.replaceFirstChar { it.uppercase() }}")
+                        return@launch
+                    }
+                    when (attempt.status) {
+                        "failed" -> {
+                            val why = attempt.reason ?: "failed"
+                            showToast("OAuth sign-in $why", isError = true)
+                            return@launch
+                        }
+                        "link_required" -> {
+                            val email = attempt.link?.email ?: attempt.emailHint ?: "your account"
+                            showToast("Sign in with email ($email) first to link $provider", isError = true)
+                            return@launch
+                        }
+                        "email_required" -> {
+                            showToast("Account setup requires email — please finish via Sign Up", isError = true)
+                            return@launch
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                showToast(e.message ?: "OAuth sign-in unavailable", isError = true)
             }
         }
     }
@@ -230,12 +346,16 @@ class LinerAppController(
             closeSearch()
             return true
         }
-        if (_queueSheetOpen.value) {
-            _queueSheetOpen.value = false
+        if (_activeTrackMenu.value != null) {
+            _activeTrackMenu.value = null
             return true
         }
-        if (_friendsModalOpen.value) {
-            _friendsModalOpen.value = false
+        if (_addToPlaylistTrack.value != null) {
+            _addToPlaylistTrack.value = null
+            return true
+        }
+        if (_queueSheetOpen.value) {
+            _queueSheetOpen.value = false
             return true
         }
         if (_notificationsOpen.value) {
@@ -270,17 +390,21 @@ class LinerAppController(
         _queueSheetOpen.value = open
     }
 
-    fun setFriendsModalOpen(open: Boolean) {
-        _friendsModalOpen.value = open
-        if (open) refreshSocial()
-    }
-
     fun setNotificationsOpen(open: Boolean) {
         _notificationsOpen.value = open
         if (open) refreshSocial()
     }
 
+    fun openTrackMenu(track: Track) {
+        _activeTrackMenu.value = track
+    }
+
+    fun closeTrackMenu() {
+        _activeTrackMenu.value = null
+    }
+
     fun openAddToPlaylist(track: Track) {
+        _activeTrackMenu.value = null
         _addToPlaylistTrack.value = track
     }
 
@@ -302,8 +426,9 @@ class LinerAppController(
         when (host) {
             "playlist" -> pathSegs.firstOrNull()?.let { navigate(AppRoute.UserPlaylistDetail(it)) }
             "artist" -> pathSegs.firstOrNull()?.let { navigate(AppRoute.ArtistDetail(it)) }
-            "album", "collection" -> pathSegs.firstOrNull()?.let { navigate(AppRoute.CatalogCollection(it, "album")) }
-            "profile", "u" -> pathSegs.firstOrNull()?.let { navigate(AppRoute.Profile(it)) }
+            "album", "collection" -> pathSegs.firstOrNull()?.let { navigate(AppRoute.Album(it)) }
+            "catalog-playlist" -> pathSegs.firstOrNull()?.let { navigate(AppRoute.CatalogPlaylist(it)) }
+            "profile", "u", "user" -> pathSegs.firstOrNull()?.let { navigate(AppRoute.Profile(it)) }
             "track" -> pathSegs.firstOrNull()?.let { tid ->
                 scope.launch {
                     val track = runCatching { container.ytMusic.getTrack(tid) }.getOrNull()
@@ -324,9 +449,10 @@ class LinerAppController(
         }
     }
 
-    // ---- Home Feed ----
+    // ---- Home Feed & My Wave ----
 
     fun refreshHome() {
+        if (session.value == null) return
         scope.launch {
             _home.update { it.copy(loading = true, error = null) }
             try {
@@ -353,6 +479,7 @@ class LinerAppController(
                     _home.value = HomeFeedState(
                         loading = false,
                         loadedOnce = true,
+                        waveStarting = _home.value.waveStarting,
                         dailyMixes = mixesDef.await(),
                         popularAlbums = albumsDef.await(),
                         listeningNow = nowDef.await(),
@@ -368,9 +495,53 @@ class LinerAppController(
         }
     }
 
-    // ---- Library & Likes ----
+    fun loadWaveStyles() {
+        if (session.value == null) return
+        scope.launch {
+            val styles = runCatching { endpoints.getWaveStyles() }.getOrDefault(emptyList())
+            if (styles.isNotEmpty()) {
+                _home.update { it.copy(waveStyles = styles) }
+            }
+        }
+    }
+
+    fun startOrToggleMyWave(
+        styleId: String? = container.settingsStore.state.value.waveStyleId,
+        discovery: WaveDiscovery = container.settingsStore.state.value.waveDiscovery,
+    ) {
+        if (session.value == null) {
+            showToast("Sign in to use My Wave personalized radio", isError = true)
+            return
+        }
+        val st = playerEngine.state.value
+        val curSettings = container.settingsStore.state.value
+        if (AudioMath.isWaveContext(st.playbackContext) &&
+            styleId == curSettings.waveStyleId &&
+            discovery == curSettings.waveDiscovery
+        ) {
+            playerEngine.togglePlayPause()
+            return
+        }
+        scope.launch {
+            _home.update { it.copy(waveStarting = true) }
+            container.settingsStore.update { it.copy(waveStyleId = styleId, waveDiscovery = discovery) }
+            val result = playerEngine.startWave(styleId, discovery)
+            _home.update { it.copy(waveStarting = false) }
+            result.onFailure { err ->
+                val msg = if (err is LinerApiException && err.code == "WAVE_NO_TASTE") {
+                    "Listen to a few more tracks to unlock My Wave"
+                } else {
+                    err.message ?: "My Wave is unavailable right now"
+                }
+                showToast(msg, isError = true)
+            }
+        }
+    }
+
+    // ---- Library, Likes & Playlists ----
 
     fun refreshLibrary() {
+        if (session.value == null) return
         scope.launch {
             _library.update { it.copy(loading = true) }
             coroutineScope {
@@ -413,6 +584,10 @@ class LinerAppController(
             showToast("Local tracks stay on this device")
             return
         }
+        if (session.value == null) {
+            showToast("Sign in to like tracks", isError = true)
+            return
+        }
         val wasLiked = track.id in _library.value.likedIds
         _library.update { st ->
             if (wasLiked) {
@@ -429,7 +604,11 @@ class LinerAppController(
         }
         scope.launch {
             try {
-                if (wasLiked) endpoints.unlikeTrack(track.id) else endpoints.likeTrack(track.id)
+                if (wasLiked) {
+                    endpoints.unlikeTrack(track.id)
+                } else {
+                    endpoints.likeTrack(track.id, waveBatchId = playerEngine.waveBatchIdForTrack(track.id))
+                }
             } catch (e: Exception) {
                 showToast(e.message ?: "Failed to update like", isError = true)
                 refreshLibrary()
@@ -451,6 +630,42 @@ class LinerAppController(
         }
     }
 
+    fun updatePlaylist(
+        playlistId: String,
+        title: String?,
+        description: String?,
+        isPublic: Boolean,
+        onUpdated: (UserPlaylist) -> Unit = {},
+    ) {
+        scope.launch {
+            try {
+                var updated = endpoints.updatePlaylist(playlistId, title, description)
+                if (updated.isPublic != isPublic) {
+                    updated = endpoints.setPlaylistVisibility(playlistId, isPublic)
+                }
+                _library.update { st ->
+                    st.copy(playlists = st.playlists.map { if (it.id == playlistId) updated else it })
+                }
+                showToast("Playlist updated")
+                onUpdated(updated)
+            } catch (e: Exception) {
+                showToast(e.message ?: "Update failed", isError = true)
+            }
+        }
+    }
+
+    fun copyPlaylist(playlistId: String) {
+        scope.launch {
+            try {
+                val copied = endpoints.copyPlaylist(playlistId)
+                _library.update { it.copy(playlists = listOf(copied) + it.playlists) }
+                showToast("Copied \"${copied.title}\" to your library")
+            } catch (e: Exception) {
+                showToast(e.message ?: "Could not copy playlist", isError = true)
+            }
+        }
+    }
+
     fun addTrackToPlaylist(playlist: UserPlaylist, track: Track) {
         scope.launch {
             try {
@@ -467,20 +682,56 @@ class LinerAppController(
         }
     }
 
-    fun deletePlaylist(playlistId: String) {
+    fun removeTrackFromPlaylist(playlistId: String, itemId: String, onRemoved: () -> Unit = {}) {
+        scope.launch {
+            try {
+                endpoints.removePlaylistItem(playlistId, itemId)
+                refreshLibrary()
+                showToast("Removed from playlist")
+                onRemoved()
+            } catch (e: Exception) {
+                showToast(e.message ?: "Could not remove track", isError = true)
+            }
+        }
+    }
+
+    fun deletePlaylist(playlistId: String, onDeleted: () -> Unit = { navigateBack() }) {
         scope.launch {
             try {
                 endpoints.deletePlaylist(playlistId)
                 _library.update { st -> st.copy(playlists = st.playlists.filterNot { it.id == playlistId }) }
                 showToast("Playlist deleted")
-                navigateBack()
+                onDeleted()
             } catch (e: Exception) {
                 showToast(e.message ?: "Delete failed", isError = true)
             }
         }
     }
 
+    fun importExternalPlaylist(preview: ImportedPlaylistPreview) {
+        scope.launch {
+            val trackIds = preview.tracks.mapNotNull { it.matchedTrack?.id }
+            if (trackIds.isEmpty()) {
+                showToast("No matching tracks found to import", isError = true)
+                return@launch
+            }
+            try {
+                val pl = endpoints.createPlaylist(preview.title, preview.description, false)
+                endpoints.addPlaylistTracks(pl.id, trackIds)
+                refreshLibrary()
+                _importModalOpen.value = false
+                showToast("Imported ${trackIds.size} tracks into \"${pl.title}\"")
+            } catch (e: Exception) {
+                showToast(e.message ?: "Import failed", isError = true)
+            }
+        }
+    }
+
     fun toggleSaveCollection(kind: String, id: String, currentlySaved: Boolean) {
+        if (session.value == null) {
+            showToast("Sign in to save items to your library", isError = true)
+            return
+        }
         scope.launch {
             try {
                 if (currentlySaved) endpoints.removeCollection(kind, id) else endpoints.saveCollection(kind, id)
@@ -495,12 +746,61 @@ class LinerAppController(
     fun downloadTrackOffline(track: Track) {
         scope.launch {
             showToast("Saving \"${track.title}\" offline...")
-            val ok = runCatching {
-                val resolved = container.streamResolver.resolve(track)
-                container.audioDiskCache.saveTrackOffline(track, resolved.uri, resolved.mimeType)
-            }.getOrDefault(false)
-            showToast(if (ok) "Saved offline" else "Offline save failed", isError = !ok)
+            val result = runCatching {
+                val resolved = container.streamResolver.resolve(track, container.settingsStore.state.value.audioQuality)
+                if (resolved.isHls) {
+                    return@runCatching "hls"
+                }
+                val saved = container.audioDiskCache.saveTrackOffline(
+                    track = track,
+                    sourceUrl = resolved.uri,
+                    mimeType = resolved.mimeType,
+                    headers = resolved.headers,
+                    isHls = resolved.isHls,
+                )
+                if (saved) "ok" else "fail"
+            }.getOrDefault("fail")
+            when (result) {
+                "ok" -> showToast("Saved offline")
+                "hls" -> showToast("HLS streams cannot be saved offline", isError = true)
+                else -> showToast("Offline save failed", isError = true)
+            }
             refreshStorageUsage()
+        }
+    }
+
+    fun removeSavedOfflineTrack(trackId: String) {
+        scope.launch {
+            container.audioDiskCache.removeSavedOffline(trackId)
+            refreshStorageUsage()
+            showToast("Removed offline download")
+        }
+    }
+
+    fun removeCachedTrack(trackId: String) {
+        scope.launch {
+            container.audioDiskCache.removeCachedTrack(trackId)
+            refreshStorageUsage()
+            showToast("Removed from audio cache")
+        }
+    }
+
+    fun removeLocalTrack(trackId: String) {
+        scope.launch {
+            container.localLibrary.removeLocalTrack(trackId)
+            refreshStorageUsage()
+            showToast("Removed local track")
+        }
+    }
+
+    fun endOtherAccountSessions() {
+        scope.launch {
+            runCatching { endpoints.endOtherAccountSessions() }
+                .onSuccess {
+                    showToast("Signed out all other devices")
+                    refreshSocial()
+                }
+                .onFailure { showToast(it.message ?: "Could not revoke sessions", isError = true) }
         }
     }
 
@@ -510,6 +810,40 @@ class LinerAppController(
             val count = container.localLibrary.importAudioUris(uris)
             showToast(if (count > 0) "Imported $count local track(s)" else "No new tracks imported")
             refreshStorageUsage()
+        }
+    }
+
+    fun clearAllLocalTracks() {
+        scope.launch {
+            container.localLibrary.removeAllLocalTracks()
+            refreshStorageUsage()
+            showToast("Removed all imported local tracks")
+        }
+    }
+
+    fun reportLyrics(track: Track, reason: String, note: String?) {
+        scope.launch {
+            val ok = container.lyricsRepository.reportCurrentLyrics(track, reason, note)
+            showToast(if (ok) "Thanks! Lyrics report submitted" else "Could not submit report", isError = !ok)
+        }
+    }
+
+    fun hideTrackFromRecommendations(track: Track) {
+        scope.launch {
+            val waveBatchId = playerEngine.waveBatchIdForTrack(track.id)
+            runCatching { endpoints.hideFromRecommendations("track", track.id, waveBatchId = waveBatchId) }
+                .onSuccess {
+                    showToast("Hidden \"${track.title}\" from recommendations")
+                    refreshSocial()
+                }
+                .onFailure { showToast(it.message ?: "Failed to hide track", isError = true) }
+        }
+    }
+
+    fun unhideFromRecommendations(hiddenId: String) {
+        scope.launch {
+            runCatching { endpoints.unhideFromRecommendations(hiddenId) }
+                .onSuccess { refreshSocial() }
         }
     }
 
@@ -617,6 +951,7 @@ class LinerAppController(
     // ---- Social, Friends, Notifications, Account ----
 
     fun refreshSocial() {
+        if (session.value == null) return
         scope.launch {
             coroutineScope {
                 val fDef = async { runCatching { endpoints.listFriends().items }.getOrDefault(emptyList()) }
@@ -652,6 +987,14 @@ class LinerAppController(
         }
     }
 
+    fun cancelFriendRequest(userId: String) {
+        scope.launch {
+            runCatching { endpoints.cancelFriendRequest(userId) }
+                .onSuccess { showToast("Friend request canceled"); refreshSocial() }
+                .onFailure { showToast(it.message ?: "Failed", isError = true) }
+        }
+    }
+
     fun sendFriendRequest(userId: String) {
         scope.launch {
             runCatching { endpoints.sendFriendRequest(userId) }
@@ -675,6 +1018,13 @@ class LinerAppController(
         }
     }
 
+    fun dismissNotification(id: String) {
+        scope.launch {
+            runCatching { endpoints.dismissNotification(id) }
+            _social.update { st -> st.copy(notifications = st.notifications.filterNot { it.id == id }) }
+        }
+    }
+
     fun refreshStorageUsage() {
         scope.launch {
             _storageUsage.value = container.audioDiskCache.computeUsage()
@@ -693,8 +1043,10 @@ class LinerAppController(
         scope.launch {
             container.playerEngine.pause()
             container.apiClient.clearSessionAndLogout()
+            _guestMode.value = false
             _backStack.value = listOf(AppRoute.Home)
             _fullscreenPlayerOpen.value = false
+            showToast("Signed out")
         }
     }
 }

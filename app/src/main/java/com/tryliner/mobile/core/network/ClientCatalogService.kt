@@ -11,7 +11,7 @@ import okhttp3.Request
 
 /**
  * 1:1 port of `src/shared/api/clientCatalog.ts`, `catalogTracks.ts`,
- * `src/shared/media/search/mergeSoundCloudTracks.ts`, and `src/features/library/services/import/*`.
+ * `src/shared/media/search/mergeSoundCloudTracks.ts`, and `src/features/library/services/import`.
  */
 class ClientCatalogService(
     val ytMusic: YouTubeMusicClient,
@@ -30,7 +30,7 @@ class ClientCatalogService(
                 profiles.map { SearchResultItem.ProfileHit(it) }
             }
             SearchFilter.ALL -> {
-                val ytDef = async { runCatching { ytMusic.search(clean, SearchFilter.ALL) }.getOrDefault(emptyList()) }
+                val ytDef = async { runCatching { ytMusic.search(clean, SearchFilter.ALL.apiType) }.getOrDefault(emptyList()) }
                 val scDef = async { runCatching { soundCloud.searchTracks(clean, limit = 10) }.getOrDefault(emptyList()) }
                 val profDef = async { runCatching { endpoints.searchProfiles(clean, limit = 5) }.getOrNull()?.items.orEmpty() }
                 val plDef = async { runCatching { endpoints.searchPublicPlaylists(clean, limit = 5) }.getOrNull()?.items.orEmpty() }
@@ -51,12 +51,12 @@ class ClientCatalogService(
                 merged + publicPl + profiles
             }
             SearchFilter.TRACKS -> {
-                val ytDef = async { runCatching { ytMusic.search(clean, SearchFilter.TRACKS) }.getOrDefault(emptyList()) }
+                val ytDef = async { runCatching { ytMusic.search(clean, SearchFilter.TRACKS.apiType) }.getOrDefault(emptyList()) }
                 val scDef = async { runCatching { soundCloud.searchTracks(clean, limit = 15) }.getOrDefault(emptyList()) }
                 mergeSearchWithSoundCloud(ytDef.await(), scDef.await())
             }
             SearchFilter.PLAYLISTS -> {
-                val ytDef = async { runCatching { ytMusic.search(clean, SearchFilter.PLAYLISTS) }.getOrDefault(emptyList()) }
+                val ytDef = async { runCatching { ytMusic.search(clean, SearchFilter.PLAYLISTS.apiType) }.getOrDefault(emptyList()) }
                 val plDef = async { runCatching { endpoints.searchPublicPlaylists(clean, limit = 15) }.getOrNull()?.items.orEmpty() }
                 val userPlaylists = plDef.await().map {
                     SearchResultItem.PlaylistHit(
@@ -70,7 +70,7 @@ class ClientCatalogService(
                 userPlaylists + ytDef.await()
             }
             SearchFilter.ARTISTS, SearchFilter.ALBUMS -> {
-                runCatching { ytMusic.search(clean, filter) }.getOrDefault(emptyList())
+                runCatching { ytMusic.search(clean, filter.apiType) }.getOrDefault(emptyList())
             }
         }
     }
@@ -103,17 +103,23 @@ class ClientCatalogService(
         }
     }
 
-    suspend fun getRadioFallback(trackId: String, k: Int = 20): List<Track> {
+    suspend fun getAlbum(albumId: String): AlbumDetails = ytMusic.getAlbum(albumId)
+
+    suspend fun getPlaylist(playlistId: String): CatalogPlaylistDetails = ytMusic.getPlaylist(playlistId)
+
+    suspend fun getArtist(artistId: String): ArtistDetails = ytMusic.getArtist(artistId)
+
+    suspend fun getRadioFallback(trackId: String, limit: Int = 20): List<Track> {
         return if (trackId.startsWith("sc:")) {
-            soundCloud.getRelatedTracks(trackId, limit = k)
+            soundCloud.getRelated(trackId, limit = limit)
         } else {
-            ytMusic.getRadio(trackId, k = k)
+            ytMusic.getRadio(trackId, limit = limit)
         }
     }
 
     suspend fun findYoutubeStandIn(track: Track): String? {
         val query = "${track.title} ${track.artistLine}".trim()
-        val hits = runCatching { ytMusic.search(query, SearchFilter.TRACKS) }.getOrDefault(emptyList())
+        val hits = runCatching { ytMusic.search(query, SearchFilter.TRACKS.apiType) }.getOrDefault(emptyList())
             .filterIsInstance<SearchResultItem.TrackHit>()
         return hits.firstOrNull()?.track?.id
     }
@@ -189,7 +195,7 @@ class ClientCatalogService(
         val resolved = soundCloud.resolveUrl(url)?.jsonObject ?: error("Could not resolve SoundCloud URL")
         val kind = resolved["kind"]?.jsonPrimitive?.contentOrNull
         if (kind == "track") {
-            val track = soundCloud.parseTrack(resolved) ?: error("Invalid SoundCloud track")
+            val track = soundCloud.mapTrack(resolved) ?: error("Invalid SoundCloud track")
             return ImportedPlaylistPreview(
                 source = ImportSource.SOUNDCLOUD,
                 sourceUrl = url,
@@ -213,7 +219,7 @@ class ClientCatalogService(
         val stubIds = mutableListOf<String>()
         for (el in rawTracks) {
             val obj = el as? JsonObject ?: continue
-            val t = soundCloud.parseTrack(obj)
+            val t = soundCloud.mapTrack(obj)
             if (t != null) {
                 parsedTracks.add(t)
             } else {
@@ -365,7 +371,7 @@ class ClientCatalogService(
         return candidates.take(100).map { cand ->
             val q = "${cand.title} ${cand.artists.joinToString(" ")}".trim()
             val match = runCatching {
-                ytMusic.search(q, SearchFilter.TRACKS)
+                ytMusic.search(q, SearchFilter.TRACKS.apiType)
                     .filterIsInstance<SearchResultItem.TrackHit>()
                     .firstOrNull()
                     ?.track

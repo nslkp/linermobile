@@ -9,7 +9,7 @@ import kotlinx.serialization.encodeToString
 import java.net.URLEncoder
 
 /**
- * 1:1 typed port of all Liner Backend API endpoints (`src/shared/api/endpoints/*.ts`).
+ * 1:1 typed port of all Liner Backend API endpoints (`src/shared/api/endpoints`).
  */
 class LinerEndpoints(
     val client: LinerApiClient,
@@ -145,11 +145,15 @@ class LinerEndpoints(
         client.executeRequest("DELETE", "/v1/me/sessions")
     }
 
-    suspend fun changePassword(currentPassword: String?, newPassword: String) {
+    suspend fun changePassword(
+        currentPassword: String?,
+        newPassword: String,
+        signOutOtherSessions: Boolean = false,
+    ) {
         client.executeRequest(
             "PUT",
             "/v1/me/password",
-            json.encodeToString(ChangePasswordBody(currentPassword, newPassword)),
+            json.encodeToString(ChangePasswordBody(currentPassword, newPassword, signOutOtherSessions)),
         )
     }
 
@@ -249,9 +253,14 @@ class LinerEndpoints(
         val res = client.executeRequest(
             "POST",
             "/v1/me/playlists",
-            json.encodeToString(CreatePlaylistBody(title.trim(), description?.trim(), isPublic)),
+            json.encodeToString(CreatePlaylistBody(title.trim(), description?.trim()?.takeIf { it.isNotEmpty() })),
         )
-        return json.decodeFromString(res.body)
+        val created = json.decodeFromString<UserPlaylist>(res.body)
+        return if (isPublic && !created.isPublic) {
+            runCatching { setPlaylistVisibility(created.id, true) }.getOrDefault(created)
+        } else {
+            created
+        }
     }
 
     suspend fun updatePlaylist(id: String, title: String?, description: String?): UserPlaylist {
@@ -457,17 +466,21 @@ class LinerEndpoints(
         title: String,
         artist: String,
         durationMs: Long?,
-        reason: String,
+        reasons: List<String>,
         provider: String?,
-        note: String?,
+        syncLevel: String? = null,
+        offsetMs: Long? = null,
+        note: String? = null,
     ) {
         client.executeRequest(
             "PUT",
             "/v1/me/lyrics/reports/${enc(trackId)}",
             json.encodeToString(
                 LyricsReportBody(
-                    reason = reason,
+                    reasons = reasons.ifEmpty { listOf("out_of_sync") },
                     provider = provider,
+                    syncLevel = syncLevel,
+                    offsetMs = offsetMs,
                     note = note?.takeIf { it.isNotBlank() },
                     title = title.trim().take(300),
                     artist = artist.trim().take(300),
@@ -595,22 +608,28 @@ class LinerEndpoints(
     @Serializable private data class RecoveryRequest(val email: String, val pow: PowSolution? = null)
     @Serializable private data class SecretHashBody(val secretHash: String)
     @Serializable private data class SecretBody(val secret: String)
-    @Serializable private data class ChangePasswordBody(val currentPassword: String?, val newPassword: String)
+    @Serializable private data class ChangePasswordBody(
+        val currentPassword: String?,
+        val newPassword: String,
+        val signOutOtherSessions: Boolean = false,
+    )
     @Serializable private data class ChangeEmailBody(val email: String, val password: String?)
     @Serializable private data class ChangeUsernameBody(val username: String)
     @Serializable private data class WaveBatchIdBody(val waveBatchId: String)
-    @Serializable private data class CreatePlaylistBody(val title: String, val description: String?, val isPublic: Boolean)
+    @Serializable private data class CreatePlaylistBody(val title: String, val description: String? = null)
     @Serializable private data class UpdatePlaylistBody(val title: String?, val description: String?)
     @Serializable private data class VisibilityBody(val public: Boolean)
     @Serializable private data class AddPlaylistItemsBody(val trackIds: List<String>)
     @Serializable private data class MoveItemBody(val beforeItemId: String?, val revision: Int)
     @Serializable private data class LyricsReportBody(
-        val reason: String,
-        val provider: String?,
-        val note: String?,
+        val reasons: List<String>,
+        val provider: String? = null,
+        val syncLevel: String? = null,
+        val offsetMs: Long? = null,
+        val note: String? = null,
         val title: String,
         val artist: String,
-        val durationMs: Long?,
+        val durationMs: Long? = null,
     )
     @Serializable private data class UserIdBody(val userId: String)
     @Serializable private data class HideTrackBody(val kind: String, val trackId: String, val waveBatchId: String?)

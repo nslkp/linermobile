@@ -71,24 +71,24 @@ class AppContainer(val context: Context) {
     val audioDiskCache: AudioDiskCache = AudioDiskCache(context, database, okHttpClient, settingsStore)
     val localLibrary: LocalLibraryManager = LocalLibraryManager(context, database)
     val lyricsRepository: LyricsRepository = LyricsRepository(endpoints, database, appScope)
-    val realtimeClient: RealtimeClient = RealtimeClient(apiClient, okHttpClient, appScope)
+    val realtimeClient: RealtimeClient = RealtimeClient(apiClient, appScope)
     val dspAudioProcessor: LinerDspAudioProcessor = LinerDspAudioProcessor()
 
     val streamResolver: StreamResolver = StreamResolver(
         endpoints = endpoints,
         ytMusic = ytMusic,
         soundCloud = soundCloud,
-        diskCache = audioDiskCache,
+        audioDiskCache = audioDiskCache,
         localLibrary = localLibrary,
     )
 
     val playerEngine: PlayerEngine = PlayerEngine(
         context = context,
         streamResolver = streamResolver,
-        dspProcessor = dspAudioProcessor,
-        diskCache = audioDiskCache,
+        dspAudioProcessor = dspAudioProcessor,
         endpoints = endpoints,
-        catalog = catalogService,
+        catalogService = catalogService,
+        audioDiskCache = audioDiskCache,
         lyricsRepository = lyricsRepository,
         realtimeClient = realtimeClient,
         settingsStore = settingsStore,

@@ -137,20 +137,38 @@ fun UserPlaylistDetailScreen(
                 }
             }
             itemsIndexed(filteredItems, key = { _, item -> item.id }) { idx, item ->
-                TrackRow(
-                    track = item.track,
-                    isPlaying = player.isPlaying,
-                    isCurrent = player.currentTrack?.id == item.track.id,
-                    isLiked = item.track.id in likedIds,
-                    indexNumber = idx + 1,
-                    coverSigner = controller.container.coverSigner,
-                    onClick = {
-                        controller.playerEngine.playTrack(item.track, tracks, "playlist:$playlistId", pl?.coverUrl)
-                    },
-                    onLikeClick = { controller.toggleLike(item.track) },
-                    onMoreClick = { onTrackMenu(item.track) },
-                    modifier = Modifier.padding(horizontal = 8.dp),
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TrackRow(
+                        track = item.track,
+                        isPlaying = player.isPlaying,
+                        isCurrent = player.currentTrack?.id == item.track.id,
+                        isLiked = item.track.id in likedIds,
+                        indexNumber = idx + 1,
+                        coverSigner = controller.container.coverSigner,
+                        onClick = {
+                            controller.playerEngine.playTrack(item.track, tracks, "playlist:$playlistId", pl?.coverUrl)
+                        },
+                        onLikeClick = { controller.toggleLike(item.track) },
+                        onMoreClick = { onTrackMenu(item.track) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (isOwner) {
+                        LinerIconButton(
+                            icon = LinerIcon.CLOSE,
+                            onClick = {
+                                controller.removeTrackFromPlaylist(playlistId, item.id) {
+                                    details = details?.copy(items = details?.items.orEmpty().filterNot { it.id == item.id })
+                                }
+                            },
+                            tint = colors.textTertiary,
+                            size = 30.dp,
+                            iconSize = 14.dp,
+                        )
+                    }
+                }
             }
         },
     )
@@ -588,17 +606,36 @@ fun OfflineTracksScreen(
                 }
             } else {
                 itemsIndexed(tracks, key = { idx, t -> "${t.id}:$idx" }) { idx, track ->
-                    TrackRow(
-                        track = track,
-                        isPlaying = player.isPlaying,
-                        isCurrent = player.currentTrack?.id == track.id,
-                        isLiked = track.id in likedIds,
-                        indexNumber = idx + 1,
-                        coverSigner = controller.container.coverSigner,
-                        onClick = { controller.playerEngine.playTrack(track, tracks, "offline:${kind.name.lowercase()}") },
-                        onLikeClick = if (!track.isLocal) ({ controller.toggleLike(track) }) else null,
-                        onMoreClick = { onTrackMenu(track) },
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TrackRow(
+                            track = track,
+                            isPlaying = player.isPlaying,
+                            isCurrent = player.currentTrack?.id == track.id,
+                            isLiked = track.id in likedIds,
+                            indexNumber = idx + 1,
+                            coverSigner = controller.container.coverSigner,
+                            onClick = { controller.playerEngine.playTrack(track, tracks, "offline:${kind.name.lowercase()}") },
+                            onLikeClick = if (!track.isLocal) ({ controller.toggleLike(track) }) else null,
+                            onMoreClick = { onTrackMenu(track) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        LinerIconButton(
+                            icon = LinerIcon.CLOSE,
+                            onClick = {
+                                when (kind) {
+                                    OfflineCollectionKind.LOCAL -> controller.removeLocalTrack(track.id)
+                                    OfflineCollectionKind.CACHED -> controller.removeCachedTrack(track.id)
+                                    OfflineCollectionKind.SAVED -> controller.removeSavedOfflineTrack(track.id)
+                                }
+                            },
+                            tint = colors.textTertiary,
+                            size = 30.dp,
+                            iconSize = 14.dp,
+                        )
+                    }
                 }
             }
             item { Spacer(Modifier.height(132.dp)) }

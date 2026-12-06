@@ -38,6 +38,9 @@ class RealtimeClient(
     @Volatile
     private var shouldRun = false
 
+    @Volatile
+    private var lastAuthToken: String? = null
+
     private var reconnectJob: Job? = null
     private var heartbeatJob: Job? = null
     private var retryAttempt = 0
@@ -91,6 +94,7 @@ class RealtimeClient(
         if (!shouldRun) return
         scope.launch {
             val token = apiClient.getValidAccessToken() ?: return@launch
+            lastAuthToken = token
             val wsUrl = apiClient.baseUrl
                 .replaceFirst("https://", "wss://")
                 .replaceFirst("http://", "ws://")
@@ -144,6 +148,7 @@ class RealtimeClient(
     private fun sendRequest(type: String, payload: JsonObject) {
         val ws = webSocket ?: return
         val frame = buildJsonObject {
+            put("v", PROTOCOL_VERSION)
             put("id", UUID.randomUUID().toString())
             put("type", type)
             put("payload", payload)
@@ -223,7 +228,8 @@ class RealtimeClient(
         heartbeatJob?.cancel()
         if (!shouldRun) return
         if (code == 4003 || code == 4004) {
-            scope.launch { apiClient.refreshAuthSession() }
+            val rejected = lastAuthToken
+            scope.launch { apiClient.refreshAuthSession(failedAccessToken = rejected) }
         }
         reconnectJob?.cancel()
         reconnectJob = scope.launch {

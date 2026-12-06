@@ -21,7 +21,7 @@ object LyricsParser {
     private val TTML_ROOT = Regex("""<tt\b[^>]*>""", RegexOption.IGNORE_CASE)
     private val TTML_BODY = Regex("""<body\b[^>]*>([\s\S]*)</body>""", RegexOption.IGNORE_CASE)
     private val TTML_P = Regex("""<p\b([^>]*)>([\s\S]*?)</p>""", RegexOption.IGNORE_CASE)
-    private val TTML_SPAN = Regex("""<span\b([^>]*)>([\s\S]*?)</span>""", RegexOption.IGNORE_CASE)
+    private val TTML_SPAN_TAG = Regex("""<(/?)span\b([^>]*)>""", RegexOption.IGNORE_CASE)
     private val ATTR_REGEX = Regex("""([\w:.-]+)\s*=\s*"([^"]*)"""")
 
     private val NAMED_ENTITIES = mapOf(
@@ -104,13 +104,15 @@ object LyricsParser {
             }
 
             val text = merged.joinToString("") { it.first }
+            val firstOffsetMs = merged.firstOrNull()?.second?.let { Math.round(it * 1000.0) } ?: 0L
+            val isAbsoluteLine = startMs > 0L && firstOffsetMs >= startMs
             val words = merged.mapIndexed { i, (wText, oSec) ->
                 val rawOff = Math.round((oSec ?: 0.0) * 1000.0)
-                val wordStart = if (rawOff >= startMs) rawOff else startMs + rawOff
+                val wordStart = if (isAbsoluteLine) rawOff else startMs + rawOff
                 val nextO = merged.getOrNull(i + 1)?.second
                 val nextStart = if (nextO != null) {
                     val nr = Math.round(nextO * 1000.0)
-                    if (nr >= startMs) nr else startMs + nr
+                    if (isAbsoluteLine) nr else startMs + nr
                 } else {
                     endMs
                 }
@@ -157,26 +159,7 @@ object LyricsParser {
             val pBegin = attrs["begin"]?.let(::parseTtmlTimeMs)
             val pEnd = attrs["end"]?.let(::parseTtmlTimeMs)
 
-            val spanMatches = TTML_SPAN.findAll(inner).toList()
-            val timedWords = mutableListOf<WordData>()
-            for (sm in spanMatches) {
-                val sAttrs = parseXmlAttrs(sm.groupValues[1])
-                val sBegin = sAttrs["begin"]?.let(::parseTtmlTimeMs) ?: continue
-                val sEnd = sAttrs["end"]?.let(::parseTtmlTimeMs) ?: (sBegin + 300L)
-                val role = sAttrs["ttm:role"] ?: sAttrs["role"]
-                val isBg = role == "x-bg"
-                val spanText = decodeXmlEntities(sm.groupValues[2].replace(Regex("<[^>]*>"), ""))
-                if (spanText.isNotEmpty()) {
-                    timedWords.add(
-                        WordData(
-                            timeMs = sBegin,
-                            endMs = sEnd.coerceAtLeast(sBegin),
-                            text = spanText,
-                            isBackground = isBg,
-                        ),
-                    )
-                }
-            }
+            val timedWords = parseTtmlTimedSpans(inner)
 
             if (timedWords.isNotEmpty()) {
                 val startMs = pBegin ?: timedWords.first().timeMs
@@ -220,6 +203,70 @@ object LyricsParser {
             }
         }
         return result.takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * Parses both flat TTML `<span begin="..." end="...">` and Apple Music nested
+     * background vocal spans `<span ttm:role="x-bg">(<span begin="..." end="...">yeah</span>)</span>`.
+     */
+    private fun parseTtmlTimedSpans(inner: String): List<WordData> {
+        data class OpenSpan(
+            val beginMs: Long?,
+            val endMs: Long?,
+            val isBg: Boolean,
+            val contentStart: Int,
+            var hasTimedChild: Boolean = false,
+        )
+
+        val stack = ArrayDeque<OpenSpan>()
+        val words = mutableListOf<WordData>()
+
+        for (match in TTML_SPAN_TAG.findAll(inner)) {
+            val isClosing = match.groupValues[1] == "/"
+            if (!isClosing) {
+                val attrs = parseXmlAttrs(match.groupValues[2])
+                val beginMs = attrs["begin"]?.let(::parseTtmlTimeMs)
+                val endMs = attrs["end"]?.let(::parseTtmlTimeMs)
+                val role = attrs["ttm:role"] ?: attrs["role"]
+                val inheritedBg = stack.lastOrNull()?.isBg == true
+                val isBg = inheritedBg || role == "x-bg"
+                if (beginMs != null) {
+                    stack.lastOrNull()?.hasTimedChild = true
+                }
+                val isSelfClosing = match.groupValues[2].trimEnd().endsWith("/")
+                if (!isSelfClosing) {
+                    stack.addLast(
+                        OpenSpan(
+                            beginMs = beginMs,
+                            endMs = endMs,
+                            isBg = isBg,
+                            contentStart = match.range.last + 1,
+                        ),
+                    )
+                }
+            } else if (stack.isNotEmpty()) {
+                val closed = stack.removeLast()
+                if (closed.beginMs != null && !closed.hasTimedChild) {
+                    val rawInner = inner.substring(closed.contentStart, match.range.first)
+                    val spanText = decodeXmlEntities(rawInner.replace(Regex("<[^>]*>"), ""))
+                    if (spanText.isNotEmpty()) {
+                        val sEnd = closed.endMs ?: (closed.beginMs + 300L)
+                        words.add(
+                            WordData(
+                                timeMs = closed.beginMs,
+                                endMs = sEnd.coerceAtLeast(closed.beginMs),
+                                text = spanText,
+                                isBackground = closed.isBg,
+                            ),
+                        )
+                    }
+                }
+                if (closed.hasTimedChild || closed.beginMs != null) {
+                    stack.lastOrNull()?.hasTimedChild = true
+                }
+            }
+        }
+        return words
     }
 
     private fun tryParseQrc(raw: String): List<SyncedLine>? {

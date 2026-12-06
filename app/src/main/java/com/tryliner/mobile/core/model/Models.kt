@@ -69,11 +69,21 @@ data class PowSolution(
 
 @Serializable
 data class SessionDevice(
-    val platform: String? = null,
     val os: String? = null,
-    val version: String? = null,
+    val client: String? = null,
+    val appVersion: String? = null,
+    val browser: String? = null,
+    val platform: String? = null,
     val label: String? = null,
-)
+) {
+    val displayLabel: String
+        get() = label?.takeIf { it.isNotBlank() }
+            ?: listOfNotNull(
+                os?.replaceFirstChar { it.uppercase() },
+                client?.replaceFirstChar { it.uppercase() } ?: browser ?: platform,
+                appVersion?.let { "v$it" },
+            ).joinToString(" • ").ifBlank { "Liner Device" }
+}
 
 @Serializable
 data class AccountSession(
@@ -121,12 +131,19 @@ data class ProviderSignInStart(
 )
 
 @Serializable
+data class ProviderSignInLink(
+    val email: String = "",
+    val hasPassword: Boolean = false,
+    val canTakeOver: Boolean = false,
+)
+
+@Serializable
 data class ProviderSignInAttempt(
     val status: String,
+    val reason: String? = null,
     val tokens: AuthTokens? = null,
-    val email: String? = null,
-    val displayName: String? = null,
-    val suggestedUsername: String? = null,
+    val emailHint: String? = null,
+    val link: ProviderSignInLink? = null,
 )
 
 @Serializable
@@ -537,13 +554,13 @@ data class RecordPlaybackEventRequest(
     val playbackSessionId: String,
     val listeningSessionId: String,
     val playedDurationMs: Long,
+    val trackDurationMs: Long? = null,
     val completionRate: Double,
     val completed: Boolean,
     val skipped: Boolean,
     val loopCount: Int = 0,
     val hasSeekBackward: Boolean = false,
     val context: PlaybackContextPayload? = null,
-    val waveBatchId: String? = null,
 )
 
 @Serializable
@@ -829,7 +846,7 @@ enum class ThemeMode { SYSTEM, DARK, LIGHT }
 enum class WaveDiscovery(val apiValue: String, val label: String) {
     FAMILIAR("familiar", "Familiar"),
     BALANCED("balanced", "Balanced"),
-    EXPLORE("explore", "Discovery"),
+    EXPLORE("fresh", "Discovery"),
 }
 
 @Serializable

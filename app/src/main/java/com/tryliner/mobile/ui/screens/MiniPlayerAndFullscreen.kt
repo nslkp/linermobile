@@ -7,6 +7,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -221,7 +222,10 @@ fun FullscreenPlayerScreen(
             .background(Color.Black),
     ) {
         // Live AGSL Kawarp Domain Warp Background
-        KawarpBackground(coverUrl = track.coverUrl)
+        KawarpBackground(
+            coverUrl = track.coverUrl,
+            coverSigner = controller.container.coverSigner,
+        )
 
         Column(
             modifier = Modifier
@@ -372,6 +376,8 @@ fun FullscreenPlayerScreen(
                                 positionMs = player.positionMs,
                                 onSeekTo = { controller.playerEngine.seekTo(it) },
                                 fontScale = settings.lyricsFontScale,
+                                isPlaying = player.isPlaying,
+                                playbackRate = player.playbackRate,
                             )
                         } else {
                             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -400,6 +406,8 @@ fun FullscreenPlayerScreen(
                                     positionMs = player.positionMs,
                                     onSeekTo = { controller.playerEngine.seekTo(it) },
                                     fontScale = settings.lyricsFontScale,
+                                    isPlaying = player.isPlaying,
+                                    playbackRate = player.playbackRate,
                                     modifier = Modifier.fillMaxSize(),
                                 )
                             } else {
@@ -714,6 +722,7 @@ fun EqualizerDialog(
                     .padding(horizontal = 6.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
+                val latestEqGains by rememberUpdatedState(player.eqGains)
                 AudioMath.EQ_BANDS_HZ.forEachIndexed { idx, hz ->
                     val gain = player.eqGains.getOrElse(idx) { 0f }
                     Column(
@@ -729,12 +738,21 @@ fun EqualizerDialog(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
-                                .pointerInput(idx, player.eqGains, player.isEqEnabled) {
+                                .pointerInput(idx) {
+                                    detectTapGestures { offset ->
+                                        val norm = 1f - (offset.y / size.height.toFloat()).coerceIn(0f, 1f)
+                                        val db = AudioMath.clampEqGain(AudioMath.EQ_MIN_DB + norm * (AudioMath.EQ_MAX_DB - AudioMath.EQ_MIN_DB))
+                                        val next = latestEqGains.toMutableList()
+                                        next[idx] = db
+                                        controller.playerEngine.setEqualizer(true, next)
+                                    }
+                                }
+                                .pointerInput(idx) {
                                     detectVerticalDragGestures { change, _ ->
                                         change.consume()
                                         val norm = 1f - (change.position.y / size.height.toFloat()).coerceIn(0f, 1f)
                                         val db = AudioMath.clampEqGain(AudioMath.EQ_MIN_DB + norm * (AudioMath.EQ_MAX_DB - AudioMath.EQ_MIN_DB))
-                                        val next = player.eqGains.toMutableList()
+                                        val next = latestEqGains.toMutableList()
                                         next[idx] = db
                                         controller.playerEngine.setEqualizer(true, next)
                                     }

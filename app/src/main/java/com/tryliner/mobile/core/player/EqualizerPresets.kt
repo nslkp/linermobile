@@ -62,6 +62,9 @@ object AudioMath {
 
     fun clampEqGain(db: Float): Float = (round(db * 2f) / 2f).coerceIn(EQ_MIN_DB, EQ_MAX_DB)
 
+    fun normalizeEqGains(gains: List<Float>): List<Float> =
+        List(EQ_BANDS_HZ.size) { i -> clampEqGain(gains.getOrElse(i) { 0f }) }
+
     fun isEqFlat(gains: List<Float>): Boolean = gains.all { abs(it) < 0.01f }
 
     fun isEqActive(enabled: Boolean, gains: List<Float>): Boolean = enabled && !isEqFlat(gains)
@@ -87,6 +90,7 @@ object AudioMath {
     const val RADIO_CONTEXT_PREFIX = "radio:"
     const val WAVE_CONTEXT_PREFIX = "wave:"
     const val RADIO_REFILL_THRESHOLD = 1
+    const val RADIO_REFILL_SIZE = 10
     const val RADIO_QUEUE_SIZE = 20
 
     fun isWaveContext(context: String?): Boolean = context?.startsWith(WAVE_CONTEXT_PREFIX) == true

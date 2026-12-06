@@ -9,6 +9,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.pow
 
 data class PlayerUiState(
@@ -46,10 +48,13 @@ data class PlayerUiState(
     val isReverbEnabled: Boolean = false,
     val reverbLevel: Float = 0.25f,
     val isEqEnabled: Boolean = false,
-    val eqGains: List<Float> = EqualizerEngine.FLAT_EQ,
+    val eqGains: List<Float> = AudioMath.FLAT_EQ,
     val fullscreen: Boolean = false,
     val stats: StatsForNerdsSnapshot = StatsForNerdsSnapshot(),
-)
+) {
+    val isPlaying: Boolean get() = status == PlayerStatus.PLAYING
+    val isLoading: Boolean get() = status == PlayerStatus.LOADING
+}
 
 /**
  * Central 1:1 port of `src/features/player/engine/playerEngine.ts` + `playerStore.ts`.
@@ -72,7 +77,7 @@ class PlayerEngine(
     private val _state = MutableStateFlow(
         with(settingsStore.state.value) {
             PlayerUiState(
-                volume = volume,
+                volume = volumeGain,
                 repeatMode = repeatMode,
                 shuffle = shuffle,
                 playbackRate = playbackRate,
@@ -89,6 +94,8 @@ class PlayerEngine(
 
     @Volatile
     private var exoPlayer: ExoPlayer? = null
+    @Volatile
+    private var okHttpDataSourceFactory: OkHttpDataSource.Factory? = null
     private var mediaController: MediaController? = null
     private var originalUnshuffledQueue: List<Track> = emptyList()
     private var playJob: Job? = null
@@ -104,7 +111,12 @@ class PlayerEngine(
     private var activeWaveStyle: String? = null
     private var activeWaveDiscovery: WaveDiscovery = WaveDiscovery.BALANCED
     private var activeWaveBatchId: String? = null
+    private val waveBatchByTrackId = ConcurrentHashMap<String, String>()
     private var activeStream: ResolvedPlaybackStream? = null
+    private var streamErrorRetryCount: Int = 0
+
+    fun waveBatchIdForTrack(trackId: String): String? =
+        waveBatchByTrackId[trackId] ?: activeWaveBatchId.takeIf { AudioMath.isWaveContext(_state.value.playbackContext) }
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -155,10 +167,30 @@ class PlayerEngine(
         override fun onPlayerError(error: PlaybackException) {
             val failedStream = activeStream
             val track = _state.value.currentTrack
-            if (failedStream?.source == "liner_r2" && track != null) {
-                streamResolver.markR2Failed()
-                playResolvedTrack(track)
-                return
+            if (track != null && streamErrorRetryCount < 1) {
+                when {
+                    failedStream?.source == "liner_r2" -> {
+                        streamErrorRetryCount++
+                        streamResolver.markR2Failed()
+                        playResolvedTrack(track, isRetry = true)
+                        return
+                    }
+                    failedStream?.source == "cache" -> {
+                        streamErrorRetryCount++
+                        scope.launch {
+                            audioDiskCache.removeCachedTrack(track.id)
+                            if (_state.value.currentTrack?.id == track.id) {
+                                playResolvedTrack(track, isRetry = true)
+                            }
+                        }
+                        return
+                    }
+                    failedStream?.source?.startsWith("youtube_") == true -> {
+                        streamErrorRetryCount++
+                        playResolvedTrack(track, isRetry = true)
+                        return
+                    }
+                }
             }
             _state.update {
                 it.copy(
@@ -181,8 +213,9 @@ class PlayerEngine(
         )
     }
 
-    fun attachExoPlayer(player: ExoPlayer) {
+    fun attachExoPlayer(player: ExoPlayer, dataSourceFactory: OkHttpDataSource.Factory? = null) {
         exoPlayer = player
+        okHttpDataSourceFactory = dataSourceFactory
         player.addListener(playerListener)
         applyDspAndParams()
         startPositionTicker()
@@ -192,6 +225,7 @@ class PlayerEngine(
         positionTickerJob?.cancel()
         exoPlayer?.removeListener(playerListener)
         exoPlayer = null
+        okHttpDataSourceFactory = null
     }
 
     fun playTrack(
@@ -229,7 +263,7 @@ class PlayerEngine(
         }
 
         playResolvedTrack(track)
-        lyricsRepository.loadForTrack(track)
+        lyricsRepository.loadLyricsForTrack(track)
         maybeTriggerRadioRefill()
     }
 
@@ -244,10 +278,13 @@ class PlayerEngine(
             val hydrated = catalogService.hydrateTracks(batch.items)
             if (hydrated.isEmpty()) error("No tracks returned for My Wave")
             activeWaveBatchId = batch.batchId
+            if (batch.batchId.isNotBlank()) {
+                hydrated.forEach { waveBatchByTrackId[it.id] = batch.batchId }
+            }
             playTrack(
                 track = hydrated.first(),
                 queue = hydrated,
-                contextLabel = "${RadioMode.WAVE_CONTEXT_PREFIX}${batch.batchId}",
+                contextLabel = "${AudioMath.WAVE_CONTEXT_PREFIX}${batch.batchId}",
                 contextCover = hydrated.first().coverUrl,
             )
         }
@@ -265,7 +302,7 @@ class PlayerEngine(
             playTrack(
                 track = seedTrack,
                 queue = fullQueue,
-                contextLabel = "${RadioMode.RADIO_CONTEXT_PREFIX}${seedTrack.id}",
+                contextLabel = "${AudioMath.RADIO_CONTEXT_PREFIX}${seedTrack.id}",
                 contextCover = seedTrack.coverUrl,
             )
         }
@@ -322,7 +359,7 @@ class PlayerEngine(
             )
         }
         playResolvedTrack(target)
-        lyricsRepository.loadForTrack(target)
+        lyricsRepository.loadLyricsForTrack(target)
         maybeTriggerRadioRefill()
     }
 
@@ -371,21 +408,28 @@ class PlayerEngine(
         val nextIndex = cur.currentIndex + 1
         if (nextIndex < cur.queue.size) {
             jumpToQueueIndex(nextIndex)
-        } else if (cur.repeatMode == RepeatMode.ALL && !RadioMode.isRadioContext(cur.playbackContext)) {
+        } else if (cur.repeatMode == RepeatMode.ALL && !AudioMath.isRadioContext(cur.playbackContext)) {
             jumpToQueueIndex(0)
         } else if (settingsStore.state.value.autoplaySimilar && cur.currentTrack != null) {
+            val seedTrackId = cur.currentTrack.id
             scope.launch {
                 val more = runCatching {
-                    val res = endpoints.getLinerRadio(cur.currentTrack.id, k = 15, exclude = cur.queue.map { it.id })
+                    val res = endpoints.getLinerRadio(seedTrackId, k = 15, exclude = cur.queue.map { it.id })
                     catalogService.hydrateTracks(res.items)
                 }.getOrDefault(emptyList()).ifEmpty {
-                    catalogService.getRadioFallback(cur.currentTrack.id, limit = 15)
-                }.filter { t -> cur.queue.none { it.id == t.id } }
+                    catalogService.getRadioFallback(seedTrackId, limit = 15)
+                }
 
-                if (more.isNotEmpty()) {
-                    val updated = _state.value.queue + more
-                    _state.update { it.copy(queue = updated) }
-                    jumpToQueueIndex(cur.queue.size)
+                // Do not hijack playback if the user switched tracks while recommendations were loading
+                if (_state.value.currentTrack?.id != seedTrackId) return@launch
+                val liveQueue = _state.value.queue
+                val existingIds = liveQueue.map { it.id }.toSet()
+                val fresh = more.filter { it.id !in existingIds }
+
+                if (fresh.isNotEmpty()) {
+                    val startIdx = liveQueue.size
+                    _state.update { it.copy(queue = it.queue + fresh) }
+                    jumpToQueueIndex(startIdx)
                 } else {
                     pause()
                 }
@@ -414,15 +458,21 @@ class PlayerEngine(
     fun setVolume(linearGain: Float) {
         val clamped = linearGain.coerceIn(0f, 1f)
         _state.update { it.copy(volume = clamped) }
-        settingsStore.update { it.copy(volume = clamped) }
+        settingsStore.update { it.copy(volumeGain = clamped) }
         scope.launch(Dispatchers.Main) { exoPlayer?.volume = clamped }
     }
 
+    fun cycleRepeatMode() = toggleRepeat()
+
     fun toggleRepeat() {
-        val isRadio = RadioMode.isRadioContext(_state.value.playbackContext)
-        val next = RadioMode.nextRepeatMode(_state.value.repeatMode, isRadio)
+        val isRadio = AudioMath.isRadioContext(_state.value.playbackContext)
+        val next = AudioMath.nextRepeatMode(_state.value.repeatMode, isRadio)
         _state.update { it.copy(repeatMode = next) }
         settingsStore.update { it.copy(repeatMode = next) }
+    }
+
+    fun setShuffle(enabled: Boolean) {
+        if (_state.value.shuffle != enabled) toggleShuffle()
     }
 
     fun toggleShuffle() {
@@ -491,7 +541,7 @@ class PlayerEngine(
     }
 
     fun setEqualizer(enabled: Boolean, gains: List<Float> = _state.value.eqGains) {
-        val norm = EqualizerEngine.normalizeGains(gains)
+        val norm = AudioMath.normalizeEqGains(gains)
         _state.update { it.copy(isEqEnabled = enabled, eqGains = norm) }
         settingsStore.update { it.copy(isEqEnabled = enabled, eqGains = norm) }
         applyDspAndParams()
@@ -500,12 +550,12 @@ class PlayerEngine(
     fun setEqBand(bandIndex: Int, gainDb: Float) {
         val next = _state.value.eqGains.toMutableList()
         if (bandIndex !in next.indices) return
-        next[bandIndex] = EqualizerEngine.clampGain(gainDb)
+        next[bandIndex] = AudioMath.clampEqGain(gainDb)
         setEqualizer(true, next)
     }
 
     fun saveCustomEqPreset(name: String) {
-        val trimmed = name.trim().take(EqualizerEngine.EQ_PRESET_NAME_MAX)
+        val trimmed = name.trim().take(AudioMath.EQ_PRESET_NAME_MAX)
         if (trimmed.isEmpty()) return
         val preset = EqCustomPreset(
             id = UUID.randomUUID().toString(),
@@ -513,7 +563,7 @@ class PlayerEngine(
             gains = _state.value.eqGains,
         )
         settingsStore.update { s ->
-            val updated = (listOf(preset) + s.eqCustomPresets).take(EqualizerEngine.EQ_MAX_CUSTOM_PRESETS)
+            val updated = (listOf(preset) + s.eqCustomPresets).take(AudioMath.EQ_MAX_CUSTOM_PRESETS)
             s.copy(eqCustomPresets = updated)
         }
     }
@@ -521,6 +571,17 @@ class PlayerEngine(
     fun deleteCustomEqPreset(id: String) {
         settingsStore.update { s ->
             s.copy(eqCustomPresets = s.eqCustomPresets.filterNot { it.id == id })
+        }
+    }
+
+    fun toggleTrackAudioOverride(enabled: Boolean) {
+        val tid = _state.value.currentTrack?.id ?: return
+        if (enabled) {
+            saveCurrentTrackAudioOverride()
+        } else {
+            settingsStore.update { s ->
+                s.copy(trackAudioOverrides = s.trackAudioOverrides - tid)
+            }
         }
     }
 
@@ -586,22 +647,29 @@ class PlayerEngine(
         _state.update {
             it.copy(
                 stats = it.stats.copy(
-                    eqActive = EqualizerEngine.isActive(cur.isEqEnabled, cur.eqGains),
+                    eqActive = AudioMath.isEqActive(cur.isEqEnabled, cur.eqGains),
                     reverbActive = cur.isReverbEnabled,
                     playbackRate = cur.playbackRate,
                     pitchSemitones = cur.pitchSemitones,
                 ),
             )
         }
+        val activeTid = cur.currentTrack?.id
+        if (activeTid != null && activeTid in settingsStore.state.value.trackAudioOverrides) {
+            saveCurrentTrackAudioOverride()
+        }
     }
 
-    private fun playResolvedTrack(track: Track) {
+    private fun playResolvedTrack(track: Track, isRetry: Boolean = false) {
         playJob?.cancel()
-        playbackSessionId = UUID.randomUUID().toString()
-        trackPlayStartedAtMs = 0L
-        trackAccumulatedPlayMs = 0L
-        hasSeekBackward = false
-        loopCount = 0
+        if (!isRetry) {
+            streamErrorRetryCount = 0
+            playbackSessionId = UUID.randomUUID().toString()
+            trackPlayStartedAtMs = 0L
+            trackAccumulatedPlayMs = 0L
+            hasSeekBackward = false
+            loopCount = 0
+        }
 
         playJob = scope.launch {
             try {
@@ -638,6 +706,10 @@ class PlayerEngine(
                 }
 
                 withContext(Dispatchers.Main) {
+                    okHttpDataSourceFactory?.let { factory ->
+                        factory.setUserAgent(resolved.headers["User-Agent"])
+                        factory.setDefaultRequestProperties(resolved.headers)
+                    }
                     exo.setMediaItem(mediaItemBuilder.build())
                     exo.prepare()
                     applyDspAndParams()
@@ -708,6 +780,10 @@ class PlayerEngine(
     }
 
     private fun handleTrackEnded() {
+        if (_state.value.repeatMode == RepeatMode.ONE) {
+            skipNext(isAutoEnd = true)
+            return
+        }
         flushCurrentHistory(skipped = false)
         skipNext(isAutoEnd = true)
     }
@@ -729,8 +805,8 @@ class PlayerEngine(
         val completed = !skipped && rate >= 0.75
 
         val ctxType = when {
-            RadioMode.isWaveContext(cur.playbackContext) -> "radio"
-            RadioMode.isRadioContext(cur.playbackContext) -> "radio"
+            AudioMath.isWaveContext(cur.playbackContext) -> "radio"
+            AudioMath.isRadioContext(cur.playbackContext) -> "radio"
             cur.playbackContext?.startsWith("album:") == true -> "album"
             cur.playbackContext?.startsWith("playlist:") == true -> "playlist"
             else -> "direct"
@@ -741,13 +817,13 @@ class PlayerEngine(
             playbackSessionId = playbackSessionId,
             listeningSessionId = listeningSessionId,
             playedDurationMs = playedMs,
+            trackDurationMs = durMs,
             completionRate = rate,
             completed = completed,
             skipped = skipped,
             loopCount = loopCount,
             hasSeekBackward = hasSeekBackward,
             context = PlaybackContextPayload(type = ctxType, id = cur.playbackContext),
-            waveBatchId = if (RadioMode.isWaveContext(cur.playbackContext)) activeWaveBatchId else null,
         )
         scope.launch(Dispatchers.IO) {
             runCatching { endpoints.recordPlaybackEvent(payload) }
@@ -756,30 +832,34 @@ class PlayerEngine(
 
     private fun maybeTriggerRadioRefill() {
         val cur = _state.value
-        if (!RadioMode.isRadioContext(cur.playbackContext)) return
-        if (!RadioMode.shouldRefillRadio(cur.queue.size, cur.currentIndex)) return
+        if (!AudioMath.isRadioContext(cur.playbackContext)) return
+        if (!AudioMath.shouldRefillRadio(cur.queue.size, cur.currentIndex)) return
         if (refillJob?.isActive == true) return
 
         refillJob = scope.launch {
             val exclude = cur.queue.map { it.id }.takeLast(60)
-            val newTracks = if (RadioMode.isWaveContext(cur.playbackContext)) {
+            val newTracks = if (AudioMath.isWaveContext(cur.playbackContext)) {
                 runCatching {
                     val batch = endpoints.getWave(
-                        k = RadioMode.RADIO_REFILL_SIZE,
+                        k = AudioMath.RADIO_REFILL_SIZE,
                         exclude = exclude,
                         style = activeWaveStyle,
                         discovery = activeWaveDiscovery,
                     )
                     activeWaveBatchId = batch.batchId
-                    catalogService.hydrateTracks(batch.items)
+                    val hydrated = catalogService.hydrateTracks(batch.items)
+                    if (batch.batchId.isNotBlank()) {
+                        hydrated.forEach { waveBatchByTrackId[it.id] = batch.batchId }
+                    }
+                    hydrated
                 }.getOrDefault(emptyList())
             } else {
                 val seedId = cur.currentTrack?.id ?: return@launch
                 runCatching {
-                    val res = endpoints.getLinerRadio(seedId, k = RadioMode.RADIO_REFILL_SIZE, exclude = exclude)
+                    val res = endpoints.getLinerRadio(seedId, k = AudioMath.RADIO_REFILL_SIZE, exclude = exclude)
                     catalogService.hydrateTracks(res.items)
                 }.getOrDefault(emptyList()).ifEmpty {
-                    catalogService.getRadioFallback(seedId, limit = RadioMode.RADIO_REFILL_SIZE)
+                    catalogService.getRadioFallback(seedId, limit = AudioMath.RADIO_REFILL_SIZE)
                 }
             }
 

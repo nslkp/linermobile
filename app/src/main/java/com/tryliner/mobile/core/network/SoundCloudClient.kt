@@ -160,7 +160,7 @@ class SoundCloudClient(
         val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() } ?: return null
         val user = obj["user"]?.jsonObject
         val userName = user?.get("username")?.jsonPrimitive?.contentOrNull?.trim()
-        val userId = user?.get("id"]?.jsonPrimitive?.contentOrNull?.let { "sc:user:$it" }
+        val userId = user?.get("id")?.jsonPrimitive?.contentOrNull?.let { "sc:user:$it" }
         val publisherArtist = obj["publisher_metadata"]?.jsonObject?.get("artist")?.jsonPrimitive?.contentOrNull?.trim()
         val artistName = publisherArtist?.takeIf { it.isNotBlank() } ?: userName ?: "SoundCloud Artist"
 

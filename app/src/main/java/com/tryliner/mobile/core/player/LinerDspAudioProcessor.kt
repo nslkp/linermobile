@@ -16,19 +16,24 @@ import kotlin.math.sin
  */
 class LinerDspAudioProcessor : BaseAudioProcessor() {
 
+    private data class BiquadCoeffs(
+        val b0: Double = 1.0,
+        val b1: Double = 0.0,
+        val b2: Double = 0.0,
+        val a1: Double = 0.0,
+        val a2: Double = 0.0,
+    )
+
     private class BiquadFilter {
-        @Volatile var b0 = 1.0
-        @Volatile var b1 = 0.0
-        @Volatile var b2 = 0.0
-        @Volatile var a1 = 0.0
-        @Volatile var a2 = 0.0
+        @Volatile
+        private var coeffs: BiquadCoeffs = IDENTITY
 
         private var z1 = 0.0
         private var z2 = 0.0
 
         fun setPeaking(sampleRate: Double, freqHz: Double, q: Double, gainDb: Double) {
             if (kotlin.math.abs(gainDb) < 0.01 || freqHz >= sampleRate * 0.49) {
-                b0 = 1.0; b1 = 0.0; b2 = 0.0; a1 = 0.0; a2 = 0.0
+                coeffs = IDENTITY
                 return
             }
             val a = 10.0.pow(gainDb / 40.0)
@@ -43,23 +48,30 @@ class LinerDspAudioProcessor : BaseAudioProcessor() {
             val na1 = -2.0 * cosW0
             val na2 = 1.0 - alpha / a
 
-            b0 = nb0 / na0
-            b1 = nb1 / na0
-            b2 = nb2 / na0
-            a1 = na1 / na0
-            a2 = na2 / na0
+            coeffs = BiquadCoeffs(
+                b0 = nb0 / na0,
+                b1 = nb1 / na0,
+                b2 = nb2 / na0,
+                a1 = na1 / na0,
+                a2 = na2 / na0,
+            )
         }
 
         fun process(input: Double): Double {
-            val out = b0 * input + z1
-            z1 = b1 * input - a1 * out + z2
-            z2 = b2 * input - a2 * out
+            val c = coeffs
+            val out = c.b0 * input + z1
+            z1 = c.b1 * input - c.a1 * out + z2
+            z2 = c.b2 * input - c.a2 * out
             return out
         }
 
         fun reset() {
             z1 = 0.0
             z2 = 0.0
+        }
+
+        companion object {
+            private val IDENTITY = BiquadCoeffs()
         }
     }
 
@@ -129,21 +141,21 @@ class LinerDspAudioProcessor : BaseAudioProcessor() {
     }
 
     @Volatile private var eqEnabled: Boolean = false
-    @Volatile private var eqGains: List<Float> = EqualizerEngine.FLAT_EQ
+    @Volatile private var eqGains: List<Float> = AudioMath.FLAT_EQ
     @Volatile private var preampLinear: Double = 1.0
     @Volatile private var reverbEnabled: Boolean = false
     @Volatile private var reverbWet: Double = 0.0
 
-    private var currentSampleRate: Int = 48_000
-    private var currentChannels: Int = 2
-    private var filters: Array<Array<BiquadFilter>> = emptyArray()
-    private var reverbs: Array<ChannelReverb> = emptyArray()
+    @Volatile private var currentSampleRate: Int = 48_000
+    @Volatile private var currentChannels: Int = 2
+    @Volatile private var filters: Array<Array<BiquadFilter>> = emptyArray()
+    @Volatile private var reverbs: Array<ChannelReverb> = emptyArray()
 
     fun updateEqualizer(enabled: Boolean, gains: List<Float>) {
-        val norm = EqualizerEngine.normalizeGains(gains)
-        eqEnabled = enabled && !EqualizerEngine.isFlat(norm)
+        val norm = AudioMath.normalizeEqGains(gains)
+        eqEnabled = enabled && !AudioMath.isEqFlat(norm)
         eqGains = norm
-        preampLinear = if (eqEnabled) 10.0.pow(EqualizerEngine.preampDb(norm) / 20.0) else 1.0
+        preampLinear = if (eqEnabled) 10.0.pow(AudioMath.eqPreampDb(norm) / 20.0) else 1.0
         recomputeCoefficients()
     }
 
@@ -158,7 +170,7 @@ class LinerDspAudioProcessor : BaseAudioProcessor() {
         }
         currentSampleRate = inputAudioFormat.sampleRate.coerceAtLeast(8_000)
         currentChannels = inputAudioFormat.channelCount.coerceIn(1, 8)
-        filters = Array(currentChannels) { Array(EqualizerEngine.EQ_BANDS_HZ.size) { BiquadFilter() } }
+        filters = Array(currentChannels) { Array(AudioMath.EQ_BANDS_HZ.size) { BiquadFilter() } }
         reverbs = Array(currentChannels) { ch -> ChannelReverb(currentSampleRate, ch * 23) }
         recomputeCoefficients()
         return inputAudioFormat
@@ -228,9 +240,9 @@ class LinerDspAudioProcessor : BaseAudioProcessor() {
         val gains = eqGains
         for (chFilters in filters) {
             for (i in chFilters.indices) {
-                val freq = EqualizerEngine.EQ_BANDS_HZ[i].toDouble()
+                val freq = AudioMath.EQ_BANDS_HZ[i].toDouble()
                 val gainDb = gains.getOrElse(i) { 0f }.toDouble()
-                chFilters[i].setPeaking(sr, freq, EqualizerEngine.EQ_BAND_Q, gainDb)
+                chFilters[i].setPeaking(sr, freq, AudioMath.EQ_BAND_Q, gainDb)
             }
         }
     }

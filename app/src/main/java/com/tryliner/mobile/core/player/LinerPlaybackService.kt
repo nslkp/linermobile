@@ -3,9 +3,10 @@ package com.tryliner.mobile.core.player
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.os.Handler
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -18,18 +19,29 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.tryliner.mobile.LinerApplication
 import com.tryliner.mobile.MainActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 /**
  * AndroidX Media3 `MediaSessionService` providing:
  * - Background foreground-service playback with notification & lock-screen media controls
  * - Custom `LinerDspAudioProcessor` (10-band biquad EQ + Schroeder Reverb) wired into ExoPlayer's AudioSink
  * - OkHttp-backed MediaSource supporting progressive, adaptive, HLS (SoundCloud), and local `file://` URIs
- * - Audio focus + becoming-noisy auto-pause (matching desktop `pauseOnDeviceChange`)
+ * - Dynamic per-stream HTTP header propagation (e.g., YouTube InnerTube User-Agent)
+ * - Audio focus + dynamically updated becoming-noisy auto-pause (matching desktop `pauseOnDeviceChange`)
  */
 class LinerPlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private var player: ExoPlayer? = null
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var settingsObserverJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -43,7 +55,7 @@ class LinerPlaybackService : MediaSessionService() {
                 enableAudioTrackPlaybackParams: Boolean,
             ): AudioSink {
                 return DefaultAudioSink.Builder(context)
-                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableFloatOutput(false)
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                     .setAudioProcessors(arrayOf(dsp))
                     .build()
@@ -72,12 +84,62 @@ class LinerPlaybackService : MediaSessionService() {
             .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, true)
-            .setHandleAudioBecomingNoisy(true)
+            .setHandleAudioBecomingNoisy(app.container.settingsStore.state.value.pauseOnDeviceChange)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
 
         player = exoPlayer
-        app.container.playerEngine.attachExoPlayer(exoPlayer)
+        val engine = app.container.playerEngine
+        engine.attachExoPlayer(exoPlayer, okHttpFactory)
+
+        settingsObserverJob = serviceScope.launch {
+            app.container.settingsStore.state
+                .map { it.pauseOnDeviceChange }
+                .distinctUntilChanged()
+                .collect { pauseOnDisconnect ->
+                    exoPlayer.setHandleAudioBecomingNoisy(pauseOnDisconnect)
+                }
+        }
+
+        val sessionPlayer = object : ForwardingPlayer(exoPlayer) {
+            override fun getAvailableCommands(): Player.Commands {
+                val base = super.getAvailableCommands().buildUpon()
+                if (engine.state.value.queue.isNotEmpty()) {
+                    base.addAll(
+                        Player.COMMAND_SEEK_TO_NEXT,
+                        Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                        Player.COMMAND_SEEK_TO_PREVIOUS,
+                        Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+                    )
+                } else {
+                    base.removeAll(
+                        Player.COMMAND_SEEK_TO_NEXT,
+                        Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                        Player.COMMAND_SEEK_TO_PREVIOUS,
+                        Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+                    )
+                }
+                return base.build()
+            }
+
+            override fun isCommandAvailable(command: Int): Boolean {
+                return when (command) {
+                    Player.COMMAND_SEEK_TO_NEXT,
+                    Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                    Player.COMMAND_SEEK_TO_PREVIOUS,
+                    Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> engine.state.value.queue.isNotEmpty()
+                    else -> super.isCommandAvailable(command)
+                }
+            }
+
+            override fun hasNextMediaItem(): Boolean = engine.state.value.queue.isNotEmpty()
+            override fun hasPreviousMediaItem(): Boolean = engine.state.value.queue.isNotEmpty()
+
+            override fun seekToNext() = engine.skipNext()
+            override fun seekToNextMediaItem() = engine.skipNext()
+            override fun seekToPrevious() = engine.skipPrevious()
+            override fun seekToPreviousMediaItem() = engine.skipPrevious()
+        }
 
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -89,7 +151,7 @@ class LinerPlaybackService : MediaSessionService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        mediaSession = MediaSession.Builder(this, exoPlayer)
+        mediaSession = MediaSession.Builder(this, sessionPlayer)
             .setSessionActivity(sessionPendingIntent)
             .build()
     }
@@ -106,6 +168,8 @@ class LinerPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        settingsObserverJob?.cancel()
+        serviceScope.cancel()
         val app = application as? LinerApplication
         app?.container?.playerEngine?.detachExoPlayer()
         mediaSession?.run {

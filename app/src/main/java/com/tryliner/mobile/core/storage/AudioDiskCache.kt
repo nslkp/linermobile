@@ -104,23 +104,81 @@ class AudioDiskCache(
         }.getOrNull()
     }
 
-    suspend fun saveTrackOffline(track: Track, sourceUrl: String, mimeType: String): Boolean =
+    suspend fun saveTrackOffline(
+        track: Track,
+        sourceUrl: String,
+        mimeType: String,
+        headers: Map<String, String> = emptyMap(),
+        isHls: Boolean = false,
+    ): Boolean =
         withContext(Dispatchers.IO) {
+            if (isHls) return@withContext false
             val existingCached = getCachedAudioFile(track.id)
             val safeName = sha256Hex(track.id)
             val dest = File(savedDir, "$safeName.${extForMime(mimeType, "opus")}")
+            val tmp = File(savedDir, "$safeName.part")
 
-            val ok = if (existingCached != null && existingCached.exists()) {
-                runCatching { existingCached.copyTo(dest, overwrite = true); true }.getOrDefault(false)
-            } else {
-                runCatching {
-                    val req = Request.Builder().url(sourceUrl).get().build()
-                    okHttpClient.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) return@runCatching false
-                        resp.body?.byteStream()?.use { inp -> dest.outputStream().use { inp.copyTo(it) } }
-                        dest.length() > 0L
+            val ok = when {
+                existingCached != null && existingCached.exists() -> {
+                    if (existingCached.canonicalFile == dest.canonicalFile && dest.length() > 0L) {
+                        true
+                    } else {
+                        runCatching {
+                            existingCached.copyTo(tmp, overwrite = true)
+                            if (dest.exists()) dest.delete()
+                            if (!tmp.renameTo(dest)) {
+                                tmp.copyTo(dest, overwrite = true)
+                                tmp.delete()
+                            }
+                            dest.exists() && dest.length() > 0L
+                        }.getOrElse {
+                            tmp.delete()
+                            false
+                        }
                     }
-                }.getOrDefault(false)
+                }
+                sourceUrl.startsWith("file://") -> {
+                    runCatching {
+                        val src = File(java.net.URI(sourceUrl))
+                        if (!src.exists() || src.length() <= 0L) return@runCatching false
+                        if (src.canonicalFile == dest.canonicalFile) return@runCatching true
+                        src.copyTo(tmp, overwrite = true)
+                        if (dest.exists()) dest.delete()
+                        if (!tmp.renameTo(dest)) {
+                            tmp.copyTo(dest, overwrite = true)
+                            tmp.delete()
+                        }
+                        dest.exists() && dest.length() > 0L
+                    }.getOrElse {
+                        tmp.delete()
+                        false
+                    }
+                }
+                else -> {
+                    runCatching {
+                        val req = Request.Builder().url(sourceUrl).apply {
+                            headers.forEach { (k, v) -> header(k, v) }
+                        }.get().build()
+                        okHttpClient.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful) return@runCatching false
+                            val body = resp.body ?: return@runCatching false
+                            body.byteStream().use { inp -> tmp.outputStream().use { inp.copyTo(it) } }
+                        }
+                        if (tmp.length() <= 0L) {
+                            tmp.delete()
+                            return@runCatching false
+                        }
+                        if (dest.exists()) dest.delete()
+                        if (!tmp.renameTo(dest)) {
+                            tmp.copyTo(dest, overwrite = true)
+                            tmp.delete()
+                        }
+                        dest.exists() && dest.length() > 0L
+                    }.getOrElse {
+                        tmp.delete()
+                        false
+                    }
+                }
             }
 
             if (ok) {

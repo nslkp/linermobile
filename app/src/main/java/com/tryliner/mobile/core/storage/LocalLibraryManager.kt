@@ -16,7 +16,7 @@ import java.io.File
 import java.security.MessageDigest
 
 /**
- * 1:1 port of `electron/local-tracks/*` — copies user-selected audio files into app-private
+ * 1:1 port of `electron/local-tracks` — copies user-selected audio files into app-private
  * `local-tracks/audio/<hash>.<ext>` and extracts embedded cover art to `local-tracks/covers/<hash>.jpg`.
  */
 class LocalLibraryManager(

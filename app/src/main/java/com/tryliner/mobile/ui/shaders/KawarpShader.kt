@@ -28,7 +28,9 @@ import coil3.ImageLoader
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import coil3.toBitmap
+import com.tryliner.mobile.LinerApplication
 import com.tryliner.mobile.R
+import com.tryliner.mobile.core.crypto.CoverSigner
 import com.tryliner.mobile.ui.theme.LinerTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
@@ -88,16 +90,31 @@ float hash3(float3 p) {
     return fract((p.x + p.y) * p.z);
 }
 
-half4 sampleBlurred(shader tex, float2 uv, float2 texSize) {
+half4 sampleBlurredA(float2 uv, float2 texSize) {
     float2 px = uv * texSize;
     half4 c = half4(0.0);
     float2 o1 = float2(10.0, 10.0);
     float2 o2 = float2(22.0, -18.0);
-    c += tex.eval(clamp(px + o1, float2(1.0), texSize - 1.0));
-    c += tex.eval(clamp(px - o1, float2(1.0), texSize - 1.0));
-    c += tex.eval(clamp(px + o2, float2(1.0), texSize - 1.0));
-    c += tex.eval(clamp(px - o2, float2(1.0), texSize - 1.0));
-    c += tex.eval(clamp(px, float2(1.0), texSize - 1.0));
+    float2 hi = max(texSize - float2(1.0), float2(1.0));
+    c += uTexA.eval(clamp(px + o1, float2(1.0), hi));
+    c += uTexA.eval(clamp(px - o1, float2(1.0), hi));
+    c += uTexA.eval(clamp(px + o2, float2(1.0), hi));
+    c += uTexA.eval(clamp(px - o2, float2(1.0), hi));
+    c += uTexA.eval(clamp(px, float2(1.0), hi));
+    return c * 0.2;
+}
+
+half4 sampleBlurredB(float2 uv, float2 texSize) {
+    float2 px = uv * texSize;
+    half4 c = half4(0.0);
+    float2 o1 = float2(10.0, 10.0);
+    float2 o2 = float2(22.0, -18.0);
+    float2 hi = max(texSize - float2(1.0), float2(1.0));
+    c += uTexB.eval(clamp(px + o1, float2(1.0), hi));
+    c += uTexB.eval(clamp(px - o1, float2(1.0), hi));
+    c += uTexB.eval(clamp(px + o2, float2(1.0), hi));
+    c += uTexB.eval(clamp(px - o2, float2(1.0), hi));
+    c += uTexB.eval(clamp(px, float2(1.0), hi));
     return c * 0.2;
 }
 
@@ -116,8 +133,8 @@ half4 main(float2 fragCoord) {
     );
     float2 warped = clamp(scaledUv + (q * 0.6 + r * 0.4) * (uIntensity * 0.28), 0.0, 1.0);
 
-    half4 colA = sampleBlurred(uTexA, warped, uTexSize);
-    half4 colB = sampleBlurred(uTexB, warped, uTexSize);
+    half4 colA = sampleBlurredA(warped, uTexSize);
+    half4 colB = sampleBlurredB(warped, uTexSize);
     half4 color = mix(colA, colB, half(uBlend));
 
     float luma = dot(float3(color.rgb), float3(0.299, 0.587, 0.114));
@@ -142,6 +159,7 @@ half4 main(float2 fragCoord) {
 fun KawarpBackground(
     coverUrl: String?,
     modifier: Modifier = Modifier,
+    coverSigner: CoverSigner? = null,
     warpIntensity: Float = 1.1f,
     saturation: Float = 1.4f,
 ) {
@@ -156,21 +174,29 @@ fun KawarpBackground(
     LaunchedEffect(coverUrl) {
         if (coverUrl.isNullOrBlank()) return@LaunchedEffect
         val loaded = withContext(Dispatchers.IO) {
-            runCatching {
-                val loader = ImageLoader(context)
+            val loader = (context.applicationContext as? LinerApplication)?.imageLoader ?: ImageLoader(context)
+            suspend fun fetchSoftBitmap(url: String): Bitmap? = runCatching {
                 val req = ImageRequest.Builder(context)
-                    .data(coverUrl)
+                    .data(url)
                     .size(160, 160)
                     .build()
                 val res = loader.execute(req)
                 if (res is SuccessResult) {
-                    val bmp = res.image.toBitmap()
-                    val scaled = Bitmap.createScaledBitmap(bmp, 96, 96, true)
+                    val rawBmp = res.image.toBitmap()
+                    val softBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && rawBmp.config == Bitmap.Config.HARDWARE) {
+                        rawBmp.copy(Bitmap.Config.ARGB_8888, false)
+                    } else {
+                        rawBmp
+                    }
+                    val scaled = Bitmap.createScaledBitmap(softBmp, 96, 96, true)
                     boxBlurBitmap(scaled, passes = 3)
                 } else {
                     null
                 }
             }.getOrNull()
+
+            fetchSoftBitmap(coverUrl)
+                ?: coverSigner?.prepareFallback(coverUrl)?.let { fallbackUrl -> fetchSoftBitmap(fallbackUrl) }
         }
         if (loaded != null) {
             prevBitmap = nextBitmap ?: loaded
@@ -199,10 +225,18 @@ fun KawarpBackground(
     val bmpA = prevBitmap
     val bmpB = nextBitmap
 
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && bmpA != null && bmpB != null) {
-        val shader = remember { RuntimeShader(KAWARP_AGSL_SRC) }
+    val shader = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { RuntimeShader(KAWARP_AGSL_SRC) }.getOrNull()
+        } else {
+            null
+        }
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shader != null && bmpA != null && bmpB != null) {
         val shaderA = remember(bmpA) { BitmapShader(bmpA, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) }
         val shaderB = remember(bmpB) { BitmapShader(bmpB, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) }
+        val shaderBrush = remember(shader) { ShaderBrush(shader) }
 
         Canvas(modifier = modifier.fillMaxSize()) {
             shader.setInputShader("uTexA", shaderA)
@@ -215,7 +249,7 @@ fun KawarpBackground(
             shader.setFloatUniform("uSaturation", saturation)
             shader.setFloatUniform("uScale", 1.2f)
             shader.setFloatUniform("uDithering", 0.012f)
-            drawRect(brush = ShaderBrush(shader))
+            drawRect(brush = shaderBrush)
             drawRect(Color.Black.copy(alpha = 0.40f))
         }
     } else {

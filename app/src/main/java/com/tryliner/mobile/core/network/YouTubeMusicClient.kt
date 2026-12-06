@@ -33,10 +33,11 @@ data class ResolvedYoutubeAudio(
     val expiresAtMs: Long?,
     val contentLength: Long?,
     val clientName: String,
+    val userAgent: String? = null,
 )
 
 /**
- * 1:1 port of `packages/ytmusic` + `src/shared/youtube/innertube/*`.
+ * 1:1 port of `packages/ytmusic` + `src/shared/youtube/innertube`.
  * Handles YouTube Music InnerTube catalog (search, tracks, artists, albums, playlists, radio)
  * and direct audio stream resolution via ANDROID_VR, VISIONOS, and TVHTML5 profiles.
  */
@@ -302,7 +303,7 @@ class YouTubeMusicClient(
                 }
 
                 lastWorkingProfile = profile
-                return best.copy(clientName = profile.clientName)
+                return best.copy(clientName = profile.clientName, userAgent = profile.userAgent)
             } catch (e: Exception) {
                 errors.add("${profile.clientName}: ${e.message}")
             }
@@ -702,7 +703,7 @@ class YouTubeMusicClient(
     }
 
     private fun JsonObject.extractBestCover(): Cover? {
-        val thumbs = findAllObjects("thumbnails").flatMap { emptyList<JsonObject>() }.toMutableList()
+        val thumbs = mutableListOf<JsonObject>()
         fun walk(el: JsonElement) {
             when (el) {
                 is JsonObject -> {

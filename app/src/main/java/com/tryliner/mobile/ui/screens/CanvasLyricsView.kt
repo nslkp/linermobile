@@ -24,6 +24,7 @@ import com.tryliner.mobile.core.lyrics.LyricToken
 import com.tryliner.mobile.core.lyrics.LyricsTimingEngine
 import com.tryliner.mobile.core.model.ParsedLyrics
 import com.tryliner.mobile.core.model.SyncedLine
+import kotlinx.coroutines.isActive
 import kotlin.math.abs
 
 private data class WrappedWord(
@@ -43,7 +44,7 @@ private data class LaidOutLine(
 
 /**
  * 100% custom Jetpack Compose `Canvas` word-level synced lyrics renderer —
- * 1:1 port of `src/features/lyrics/canvas/*` (`drawWord.ts`, `timing.ts`, `edgeFog.ts`, `scrollFollow.ts`).
+ * 1:1 port of `src/features/lyrics/canvas` (`drawWord.ts`, `timing.ts`, `edgeFog.ts`, `scrollFollow.ts`).
  *
  * Features:
  * - Real-time 60fps per-word horizontal linear gradient sweep (`SWIPE_LEAD_RATIO`, `SWIPE_DURATION_RATIO`)
@@ -58,6 +59,8 @@ fun CanvasLyricsView(
     positionMs: Long,
     onSeekTo: (Long) -> Unit,
     fontScale: Float = 1.0f,
+    isPlaying: Boolean = true,
+    playbackRate: Float = 1.0f,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -65,6 +68,31 @@ fun CanvasLyricsView(
     var userScrollOffset by remember { mutableFloatStateOf(0f) }
     var manualScrollActive by remember { mutableStateOf(false) }
     var lastManualTouchMs by remember { mutableLongStateOf(0L) }
+
+    // Smooth 60fps+ frame interpolation between 100ms ExoPlayer ticks for silky word sweeps
+    var smoothPositionMs by remember { mutableLongStateOf(positionMs) }
+    val latestBasePos by rememberUpdatedState(positionMs)
+    val latestRate by rememberUpdatedState(playbackRate)
+    var anchorTimeNs by remember { mutableLongStateOf(System.nanoTime()) }
+    var anchorPosMs by remember { mutableLongStateOf(positionMs) }
+
+    LaunchedEffect(positionMs) {
+        anchorPosMs = positionMs
+        anchorTimeNs = System.nanoTime()
+        smoothPositionMs = positionMs
+    }
+
+    LaunchedEffect(isPlaying) {
+        if (!isPlaying) {
+            smoothPositionMs = latestBasePos
+            return@LaunchedEffect
+        }
+        while (isActive) {
+            val nowNs = withFrameNanos { it }
+            val elapsedMs = ((nowNs - anchorTimeNs) / 1_000_000.0 * latestRate).toLong().coerceIn(0L, 250L)
+            smoothPositionMs = anchorPosMs + elapsedMs
+        }
+    }
 
     val baseTextPx = with(density) { (26f * fontScale).dp.toPx() }
     val bgTextPx = baseTextPx * 0.78f
@@ -122,8 +150,8 @@ fun CanvasLyricsView(
         }
     }
 
-    val activeIdx = remember(parsed.syncedLines, positionMs) {
-        LyricsTimingEngine.findActiveLineIndex(parsed.syncedLines, positionMs)
+    val activeIdx = remember(parsed.syncedLines, smoothPositionMs) {
+        LyricsTimingEngine.findActiveLineIndex(parsed.syncedLines, smoothPositionMs)
     }
 
     // Resume auto-scroll 4 seconds after manual drag
@@ -162,31 +190,34 @@ fun CanvasLyricsView(
     }
 
     val currentScrollY = if (manualScrollActive) userScrollOffset.coerceIn(0f, maxScroll) else animatedAutoScroll
+    val latestScrollY by rememberUpdatedState(currentScrollY)
+    val latestMaxScroll by rememberUpdatedState(maxScroll)
+    val latestOnSeekTo by rememberUpdatedState(onSeekTo)
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .onSizeChanged { canvasSize = it }
-            .pointerInput(laidOutLines, currentScrollY) {
+            .pointerInput(laidOutLines) {
                 detectTapGestures { tapOffset ->
-                    val contentY = tapOffset.y + currentScrollY
+                    val contentY = tapOffset.y + latestScrollY
                     val hit = laidOutLines.firstOrNull { contentY >= it.topY - 12f && contentY <= it.topY + it.height + 12f }
                     if (hit != null && hit.line.timeMs >= 0L) {
                         manualScrollActive = false
-                        onSeekTo(hit.line.timeMs)
+                        latestOnSeekTo(hit.line.timeMs)
                     }
                 }
             }
-            .pointerInput(maxScroll) {
+            .pointerInput(Unit) {
                 detectVerticalDragGestures(
                     onDragStart = {
                         manualScrollActive = true
-                        userScrollOffset = currentScrollY
+                        userScrollOffset = latestScrollY
                         lastManualTouchMs = System.currentTimeMillis()
                     },
                     onVerticalDrag = { change, dragAmount ->
                         change.consume()
-                        userScrollOffset = (userScrollOffset - dragAmount).coerceIn(0f, maxScroll)
+                        userScrollOffset = (userScrollOffset - dragAmount).coerceIn(0f, latestMaxScroll)
                         lastManualTouchMs = System.currentTimeMillis()
                     },
                 )
@@ -244,7 +275,7 @@ fun CanvasLyricsView(
 
                         // 2. Active word-level sweep highlight pass
                         if (parsed.isSynced) {
-                            val hl = LyricsTimingEngine.tokenHighlight(w.token, item.line, positionMs)
+                            val hl = LyricsTimingEngine.tokenHighlight(w.token, item.line, smoothPositionMs)
                             if (hl != null && hl.opacity > 0.01f && hl.clear > 0f) {
                                 val finalOpacity = (hl.opacity * edgeAlpha).coerceIn(0f, 1f)
                                 highlightPaint.textSize = tSize
@@ -259,7 +290,7 @@ fun CanvasLyricsView(
                                     highlightPaint.clearShadowLayer()
                                 }
 
-                                if (hl.solid >= 1f) {
+                                if (hl.solid >= 0.998f) {
                                     highlightPaint.shader = null
                                     highlightPaint.color = android.graphics.Color.argb(
                                         (finalOpacity * 255f).toInt().coerceIn(0, 255),
@@ -269,7 +300,7 @@ fun CanvasLyricsView(
                                     )
                                 } else {
                                     val wPx = w.width.coerceAtLeast(1f)
-                                    val sStop = hl.solid.coerceIn(0f, 1f)
+                                    val sStop = hl.solid.coerceIn(0f, 0.998f)
                                     val cStop = (hl.clear + 1f / wPx).coerceIn(sStop + 0.001f, 1f)
                                     val fullWhite = android.graphics.Color.argb(
                                         (finalOpacity * 255f).toInt().coerceIn(0, 255),

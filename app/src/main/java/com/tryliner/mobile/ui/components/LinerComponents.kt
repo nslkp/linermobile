@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
@@ -45,7 +46,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import coil3.ImageLoader
 import coil3.compose.AsyncImage
+import com.tryliner.mobile.LinerApplication
 import com.tryliner.mobile.ToastMessage
 import com.tryliner.mobile.core.crypto.CoverSigner
 import com.tryliner.mobile.core.model.Track
@@ -259,6 +262,8 @@ fun LinerSlider(
         label = "sliderH",
     )
     val clamped = value.coerceIn(0f, 1f)
+    val latestOnChange by rememberUpdatedState(onValueChange)
+    val latestOnFinished by rememberUpdatedState(onValueChangeFinished)
 
     Box(
         modifier = modifier
@@ -266,27 +271,27 @@ fun LinerSlider(
             .onSizeChanged { widthPx = it.width.coerceAtLeast(1) }
             .pointerInput(Unit) {
                 detectTapGestures { offset ->
-                    onValueChange((offset.x / widthPx.toFloat()).coerceIn(0f, 1f))
-                    onValueChangeFinished()
+                    latestOnChange((offset.x / widthPx.toFloat()).coerceIn(0f, 1f))
+                    latestOnFinished()
                 }
             }
             .pointerInput(Unit) {
                 detectHorizontalDragGestures(
                     onDragStart = { offset ->
                         dragging = true
-                        onValueChange((offset.x / widthPx.toFloat()).coerceIn(0f, 1f))
+                        latestOnChange((offset.x / widthPx.toFloat()).coerceIn(0f, 1f))
                     },
                     onDragEnd = {
                         dragging = false
-                        onValueChangeFinished()
+                        latestOnFinished()
                     },
                     onDragCancel = {
                         dragging = false
-                        onValueChangeFinished()
+                        latestOnFinished()
                     },
                     onHorizontalDrag = { change, _ ->
                         change.consume()
-                        onValueChange((change.position.x / widthPx.toFloat()).coerceIn(0f, 1f))
+                        latestOnChange((change.position.x / widthPx.toFloat()).coerceIn(0f, 1f))
                     },
                 )
             },
@@ -380,9 +385,14 @@ fun CoverImage(
         contentAlignment = Alignment.Center,
     ) {
         if (!effectiveUrl.isNullOrBlank()) {
+            val context = LocalContext.current
+            val imageLoader = remember(context) {
+                (context.applicationContext as? LinerApplication)?.imageLoader ?: ImageLoader(context)
+            }
             AsyncImage(
                 model = effectiveUrl,
                 contentDescription = null,
+                imageLoader = imageLoader,
                 contentScale = ContentScale.Crop,
                 onError = {
                     if (!useFallback && coverSigner != null) {

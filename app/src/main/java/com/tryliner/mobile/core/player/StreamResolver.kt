@@ -144,6 +144,7 @@ class StreamResolver(
             bitrate = stream.bitrate,
             isStandIn = isStandIn,
             resolvedVideoId = videoId,
+            headers = stream.userAgent?.let { mapOf("User-Agent" to it) }.orEmpty(),
         )
     }
 

@@ -131,6 +131,9 @@ interface LyricsDao {
     @Query("UPDATE lyrics_cache SET offsetMs = :offsetMs WHERE trackId = :trackId")
     suspend fun updateOffset(trackId: String, offsetMs: Long)
 
+    @Query("UPDATE lyrics_cache SET preferredProvider = :provider WHERE trackId = :trackId")
+    suspend fun updatePreferredProvider(trackId: String, provider: String)
+
     @Query("DELETE FROM lyrics_cache WHERE trackId IN (:ids)")
     suspend fun deleteByIds(ids: List<String>)
 

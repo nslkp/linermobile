@@ -48,6 +48,7 @@ data class ApiRawResponse(
     val body: String,
     val etag: String? = null,
     val requestId: String? = null,
+    val instanceHeader: String? = null,
 )
 
 /**
@@ -111,11 +112,18 @@ class LinerApiClient(
         return current.accessToken
     }
 
-    suspend fun refreshAuthSession(): AuthTokens? = refreshMutex.withLock {
+    suspend fun refreshAuthSession(failedAccessToken: String? = null): AuthTokens? = refreshMutex.withLock {
         val current = _session.value ?: return@withLock null
-        val existingExpiry = getSessionExpiryMs(current)
-        if (existingExpiry != null && existingExpiry - System.currentTimeMillis() >= 120_000L) {
-            return@withLock current
+        if (failedAccessToken != null) {
+            // If another concurrent request already rotated the token, return the fresh one
+            if (current.accessToken != failedAccessToken) {
+                return@withLock current
+            }
+        } else {
+            val existingExpiry = getSessionExpiryMs(current)
+            if (existingExpiry != null && existingExpiry - System.currentTimeMillis() >= 120_000L) {
+                return@withLock current
+            }
         }
 
         val bodyJson = json.encodeToString(RefreshBody(current.refreshToken))
@@ -243,7 +251,7 @@ class LinerApiClient(
         var response = executeRawHttp(method, path, normalizedBody, token, extraHeaders, timeoutMs)
 
         if (response.statusCode == 401 && sessionBound) {
-            val nextToken = refreshAuthSession()?.accessToken
+            val nextToken = refreshAuthSession(failedAccessToken = sentToken)?.accessToken
             if (nextToken != null) {
                 sentToken = nextToken
                 response = executeRawHttp(method, path, normalizedBody, nextToken, extraHeaders, timeoutMs)
@@ -260,7 +268,7 @@ class LinerApiClient(
             }
         }
 
-        if (response.statusCode == 403 && edgeRetry) {
+        if (response.statusCode == 403 && edgeRetry && response.instanceHeader.isNullOrBlank()) {
             if (refreshEdgeKey()) {
                 return executeRequest(
                     method = method,
@@ -292,43 +300,63 @@ class LinerApiClient(
         path: String,
         heldEtag: String? = null,
     ): Flow<SseFrame> = flow {
-        val token = getValidAccessToken()
-        val signed = signer.signRequest("GET", path, null)
-        val reqBuilder = Request.Builder()
-            .url(baseUrl.trimEnd('/') + path)
-            .get()
-            .header("X-Api-Version", "2")
-            .header("X-Liner-Platform", "desktop")
-            .header("X-Liner-Version", appVersion.take(32))
-            .header("X-Liner-OS", "android")
-            .header("Accept", "application/json, text/event-stream")
-
-        heldEdgeKey?.let { reqBuilder.header("x-liner-edge", it) }
-        edgeClearanceCookie?.let { reqBuilder.header("Cookie", "cf_clearance=$it") }
-        token?.let { reqBuilder.header("Authorization", "Bearer $it") }
-        heldEtag?.let { reqBuilder.header("If-None-Match", it) }
-        signed.toHeaderMap().forEach { (k, v) -> reqBuilder.header(k, v) }
-
         val client = okHttpClient.newBuilder()
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .connectTimeout(12, TimeUnit.SECONDS)
             .build()
 
-        client.newCall(reqBuilder.build()).execute().use { resp ->
-            resp.header("Date")?.let { signer.syncServerTime(it) }
-            if (resp.code == 304) {
+        fun buildReq(token: String?): Request {
+            val signed = signer.signRequest("GET", path, null)
+            return Request.Builder()
+                .url(baseUrl.trimEnd('/') + path)
+                .get()
+                .header("X-Api-Version", "2")
+                .header("X-Liner-Platform", "desktop")
+                .header("X-Liner-Version", appVersion.take(32))
+                .header("X-Liner-OS", "android")
+                .header("Accept", "application/json, text/event-stream")
+                .apply {
+                    heldEdgeKey?.let { header("x-liner-edge", it) }
+                    edgeClearanceCookie?.let { header("Cookie", "cf_clearance=$it") }
+                    token?.let { header("Authorization", "Bearer $it") }
+                    heldEtag?.let { header("If-None-Match", it) }
+                    signed.toHeaderMap().forEach { (k, v) -> header(k, v) }
+                }
+                .build()
+        }
+
+        var token = getValidAccessToken()
+        var resp = client.newCall(buildReq(token)).execute()
+        if (resp.code == 401 && token != null) {
+            val next = refreshAuthSession(failedAccessToken = token)?.accessToken
+            if (next != null) {
+                resp.close()
+                token = next
+                resp = client.newCall(buildReq(token)).execute()
+            }
+        }
+        if (resp.code == 403 && resp.header("x-instance").isNullOrBlank()) {
+            if (refreshEdgeKey()) {
+                resp.close()
+                resp = client.newCall(buildReq(token)).execute()
+            }
+        }
+
+        resp.use { r ->
+            r.header("Date")?.let { signer.syncServerTime(it) }
+            if (r.code == 304) {
                 emit(SseFrame.NotModified)
                 return@use
             }
-            if (!resp.isSuccessful) {
-                val errBody = resp.body?.string().orEmpty()
+            if (!r.isSuccessful) {
+                val errBody = r.body?.string().orEmpty()
                 throw buildApiException(
-                    ApiRawResponse(resp.code, errBody, resp.header("ETag"), resp.header("x-request-id")),
+                    ApiRawResponse(r.code, errBody, r.header("ETag"), r.header("x-request-id"), r.header("x-instance")),
                 )
             }
-            resp.header("ETag")?.let { emit(SseFrame.Validator(it)) }
-            val contentType = resp.header("Content-Type").orEmpty()
-            val body = resp.body ?: return@use
+            r.header("ETag")?.let { emit(SseFrame.Validator(it)) }
+            val contentType = r.header("Content-Type").orEmpty()
+            val body = r.body ?: return@use
             if (contentType.contains("application/json", ignoreCase = true)) {
                 emit(SseFrame.JsonAnswer(body.string()))
                 return@use
@@ -408,6 +436,7 @@ class LinerApiClient(
                 body = if (r.code == 204 || r.code == 304) "" else r.body?.string().orEmpty(),
                 etag = r.header("ETag"),
                 requestId = r.header("x-request-id"),
+                instanceHeader = r.header("x-instance"),
             )
         }
     }

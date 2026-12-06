@@ -5,47 +5,52 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.tryliner.mobile.AppRoute
+import com.tryliner.mobile.LinerAppController
 import com.tryliner.mobile.core.model.ImportedPlaylistPreview
-import com.tryliner.mobile.ui.AppRoute
-import com.tryliner.mobile.ui.LinerViewModel
 import com.tryliner.mobile.ui.components.*
-import com.tryliner.mobile.ui.icons.LinerIcons
+import com.tryliner.mobile.ui.icons.LinerIcon
+import com.tryliner.mobile.ui.icons.LinerVectorIcon
 import com.tryliner.mobile.ui.theme.LinerRadii
 import com.tryliner.mobile.ui.theme.LinerTheme
 import kotlinx.coroutines.launch
 
 @Composable
 fun LibraryScreen(
-    viewModel: LinerViewModel,
+    controller: LinerAppController,
     bottomInsetDp: Dp,
+    initialTab: String = "All",
 ) {
     val colors = LinerTheme.colors
-    val lib by viewModel.libraryState.collectAsState()
-    val player by viewModel.playerState.collectAsState()
-    val likedIds by viewModel.likedIds.collectAsState()
-    val localTracks by viewModel.localTracks.collectAsState()
-    val cachedAudio by viewModel.cachedAudioEntities.collectAsState()
-    val savedOffline by viewModel.savedOfflineEntities.collectAsState()
-    val scope = rememberCoroutineScope()
+    val typo = LinerTheme.typography
+    val lib by controller.library.collectAsState()
+    val player by controller.playerEngine.state.collectAsState()
+    val likedIds by controller.likedTrackIds.collectAsState()
+    val localTracks by controller.localTracks.collectAsState()
+    val cachedTracks by controller.cachedTracks.collectAsState()
+    val savedOffline by controller.savedOfflineTracks.collectAsState()
 
-    var selectedTab by remember { mutableIntStateOf(0) }
     val tabs = listOf("All", "Playlists", "Liked", "Albums", "Artists", "Offline")
-
+    var selectedTab by remember(initialTab) { mutableStateOf(if (initialTab in tabs) initialTab else tabs.first()) }
     var createModalOpen by remember { mutableStateOf(false) }
     var importModalOpen by remember { mutableStateOf(false) }
 
-    Box(modifier = Modifier.fillMaxSize().background(colors.bgSurface)) {
+    Box(modifier = Modifier.fillMaxSize().background(colors.bgPrimary)) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(top = 12.dp, bottom = bottomInsetDp + 24.dp),
@@ -58,55 +63,58 @@ fun LibraryScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    LinerText("Library", style = LinerTheme.type.display, modifier = Modifier.weight(1f))
+                    BasicText(
+                        "Library",
+                        style = typo.heading.copy(color = colors.textPrimary, fontSize = 24.sp),
+                        modifier = Modifier.weight(1f),
+                    )
                     LinerButton(
                         onClick = { importModalOpen = true },
                         variant = LinerButtonVariant.SECONDARY,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     ) {
-                        LinerIcons.Download(tint = colors.textPrimary, size = 15.dp)
+                        LinerVectorIcon(LinerIcon.DOWNLOAD, tint = colors.textPrimary, size = 15.dp)
                         Spacer(Modifier.width(6.dp))
-                        LinerText("Import", style = LinerTheme.type.caption)
+                        BasicText("Import", style = typo.caption.copy(color = colors.textPrimary, fontWeight = FontWeight.Medium))
                     }
                     LinerButton(
                         onClick = { createModalOpen = true },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     ) {
-                        LinerIcons.Plus(tint = colors.btnPrimaryText, size = 15.dp)
+                        LinerVectorIcon(LinerIcon.PLUS, tint = colors.btnPrimaryText, size = 15.dp)
                         Spacer(Modifier.width(5.dp))
-                        LinerText("New", color = colors.btnPrimaryText, style = LinerTheme.type.caption.copy(fontWeight = FontWeight.SemiBold))
+                        BasicText("New", style = typo.caption.copy(color = colors.btnPrimaryText, fontWeight = FontWeight.SemiBold))
                     }
                 }
             }
 
             item(key = "lib_tabs") {
-                androidx.compose.foundation.lazy.LazyRow(
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
-                ) {
+                LazyRow(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)) {
                     item {
                         LinerPillTabs(
-                            labels = tabs,
-                            selectedIndex = selectedTab,
+                            items = tabs,
+                            selected = selectedTab,
+                            labelOf = { it },
                             onSelect = { selectedTab = it },
                         )
                     }
                 }
             }
 
-            // Quick Smart Collection Cards (All & Offline tabs)
-            if (selectedTab == 0 || selectedTab == 5) {
+            // Smart Collection Tiles (All & Offline tabs)
+            if (selectedTab == "All" || selectedTab == "Offline") {
                 item(key = "smart_cards") {
                     Column(
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            if (selectedTab == 0) {
+                            if (selectedTab == "All") {
                                 SmartLibraryTile(
                                     title = "Liked Songs",
                                     subtitle = "${lib.likedTracks.size} tracks",
                                     accent = colors.accentBrand,
-                                    onClick = { selectedTab = 2 },
+                                    onClick = { selectedTab = "Liked" },
                                     modifier = Modifier.weight(1f),
                                 )
                             }
@@ -114,23 +122,23 @@ fun LibraryScreen(
                                 title = "Saved Offline",
                                 subtitle = "${savedOffline.size} downloads",
                                 accent = Color(0xFF508BFF),
-                                onClick = { viewModel.navigate(AppRoute.SavedLikes) },
+                                onClick = { controller.navigate(AppRoute.SavedOffline) },
                                 modifier = Modifier.weight(1f),
                             )
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             SmartLibraryTile(
                                 title = "Cached Songs",
-                                subtitle = "${cachedAudio.size} cached",
+                                subtitle = "${cachedTracks.size} cached",
                                 accent = Color(0xFFCAFFE9),
-                                onClick = { viewModel.navigate(AppRoute.CachedTracks) },
+                                onClick = { controller.navigate(AppRoute.CachedTracks) },
                                 modifier = Modifier.weight(1f),
                             )
                             SmartLibraryTile(
                                 title = "Local Files",
                                 subtitle = "${localTracks.size} device tracks",
                                 accent = Color(0xFFFBCAFF),
-                                onClick = { viewModel.navigate(AppRoute.LocalTracks) },
+                                onClick = { controller.navigate(AppRoute.LocalTracks) },
                                 modifier = Modifier.weight(1f),
                             )
                         }
@@ -139,17 +147,21 @@ fun LibraryScreen(
             }
 
             // Playlists section
-            if (selectedTab == 0 || selectedTab == 1) {
+            if (selectedTab == "All" || selectedTab == "Playlists") {
                 if (lib.playlists.isNotEmpty() || lib.savedPlaylists.isNotEmpty()) {
-                    item(key = "pl_heading") { SectionHeading("Playlists") }
+                    item(key = "pl_heading") {
+                        SectionHeading("Playlists", modifier = Modifier.padding(top = 12.dp, bottom = 6.dp))
+                    }
+                } else if (selectedTab == "Playlists") {
+                    item { EmptyStateMessage("No playlists yet", "Create a playlist or import one from Spotify, YouTube, SoundCloud, Deezer, or Apple Music.") }
                 }
                 items(lib.playlists, key = { "upl_${it.id}" }) { pl ->
                     LibraryEntityRow(
                         title = pl.title,
                         subtitle = "${pl.trackCount} tracks • ${if (pl.isPublic) "Public" else "Private"}",
                         coverUrl = pl.coverUrl ?: pl.coverUrls.firstOrNull(),
-                        coverSigner = viewModel.container.coverSigner,
-                        onClick = { viewModel.navigate(AppRoute.UserPlaylistRoute(pl.id, pl.title)) },
+                        coverSigner = controller.container.coverSigner,
+                        onClick = { controller.navigate(AppRoute.UserPlaylistDetail(pl.id)) },
                     )
                 }
                 items(lib.savedPlaylists, key = { "spl_${it.id}" }) { sp ->
@@ -157,112 +169,100 @@ fun LibraryScreen(
                         title = sp.snapshot?.title ?: "Saved Playlist",
                         subtitle = sp.snapshot?.author ?: "Saved Playlist",
                         coverUrl = sp.snapshot?.cover?.url,
-                        coverSigner = viewModel.container.coverSigner,
-                        onClick = { viewModel.navigate(AppRoute.CatalogPlaylistRoute(sp.id, sp.snapshot?.title)) },
+                        coverSigner = controller.container.coverSigner,
+                        onClick = { controller.navigate(AppRoute.CatalogPlaylist(sp.id)) },
                     )
                 }
             }
 
             // Liked tracks tab
-            if (selectedTab == 2) {
+            if (selectedTab == "Liked") {
                 if (lib.likedTracks.isEmpty()) {
                     item {
                         EmptyStateMessage("No liked songs yet", "Tap the heart on any song to save it to your library.")
                     }
                 } else {
-                    items(lib.likedTracks, key = { "like_${it.track.id}" }) { item ->
+                    items(lib.likedTracks, key = { "like_${it.id}" }) { track ->
                         TrackRow(
-                            track = item.track,
-                            isPlaying = player.currentTrack?.id == item.track.id,
-                            isLiked = item.track.id in likedIds,
-                            coverSigner = viewModel.container.coverSigner,
+                            track = track,
+                            isPlaying = player.isPlaying,
+                            isCurrent = player.currentTrack?.id == track.id,
+                            isLiked = track.id in likedIds,
+                            coverSigner = controller.container.coverSigner,
                             onClick = {
-                                viewModel.container.playerEngine.playTrack(
-                                    track = item.track,
-                                    queue = lib.likedTracks.map { it.track },
-                                    contextName = "library:likes",
+                                controller.playerEngine.playTrack(
+                                    track = track,
+                                    queue = lib.likedTracks,
+                                    contextLabel = "library:likes",
                                 )
                             },
-                            onToggleLike = { viewModel.toggleTrackLike(item.track) },
-                            onMoreClick = { viewModel.openTrackMenu(item.track) },
-                            modifier = Modifier.padding(horizontal = 12.dp),
+                            onLikeClick = { controller.toggleLike(track) },
+                            onMoreClick = { controller.openTrackMenu(track) },
+                            modifier = Modifier.padding(horizontal = 8.dp),
                         )
                     }
                 }
             }
 
             // Saved Albums
-            if (selectedTab == 0 || selectedTab == 3) {
+            if (selectedTab == "All" || selectedTab == "Albums") {
                 if (lib.savedAlbums.isNotEmpty()) {
-                    item(key = "alb_heading") { SectionHeading("Albums") }
+                    item(key = "alb_heading") {
+                        SectionHeading("Albums", modifier = Modifier.padding(top = 12.dp, bottom = 6.dp))
+                    }
                     items(lib.savedAlbums, key = { "salb_${it.id}" }) { alb ->
                         LibraryEntityRow(
                             title = alb.snapshot?.title ?: "Album",
                             subtitle = alb.snapshot?.artists?.joinToString(", ") { it.name } ?: alb.snapshot?.author.orEmpty(),
                             coverUrl = alb.snapshot?.cover?.url,
-                            coverSigner = viewModel.container.coverSigner,
-                            onClick = { viewModel.navigate(AppRoute.AlbumRoute(alb.id, alb.snapshot?.title)) },
+                            coverSigner = controller.container.coverSigner,
+                            onClick = { controller.navigate(AppRoute.Album(alb.id)) },
                         )
                     }
-                } else if (selectedTab == 3) {
+                } else if (selectedTab == "Albums") {
                     item { EmptyStateMessage("No saved albums", "Save albums to find them quickly here.") }
                 }
             }
 
             // Saved Artists
-            if (selectedTab == 0 || selectedTab == 4) {
+            if (selectedTab == "All" || selectedTab == "Artists") {
                 if (lib.savedArtists.isNotEmpty()) {
-                    item(key = "art_heading") { SectionHeading("Artists") }
+                    item(key = "art_heading") {
+                        SectionHeading("Artists", modifier = Modifier.padding(top = 12.dp, bottom = 6.dp))
+                    }
                     items(lib.savedArtists, key = { "sart_${it.id}" }) { art ->
                         LibraryEntityRow(
                             title = art.snapshot?.name ?: "Artist",
                             subtitle = "Artist",
                             coverUrl = art.snapshot?.cover?.url,
-                            coverSigner = viewModel.container.coverSigner,
+                            coverSigner = controller.container.coverSigner,
                             isCircle = true,
-                            onClick = { viewModel.navigate(AppRoute.ArtistRoute(art.id, art.snapshot?.name)) },
+                            onClick = { controller.navigate(AppRoute.ArtistDetail(art.id, art.snapshot?.name, art.snapshot?.cover?.url)) },
                         )
                     }
-                } else if (selectedTab == 4) {
+                } else if (selectedTab == "Artists") {
                     item { EmptyStateMessage("No followed artists", "Follow artists to see them here.") }
                 }
             }
         }
 
-        // Create Playlist Modal
-        LinerModalOverlay(visible = createModalOpen, onDismiss = { createModalOpen = false }) {
+        if (createModalOpen) {
             CreatePlaylistDialog(
                 onDismiss = { createModalOpen = false },
                 onCreate = { title, desc, isPublic ->
                     createModalOpen = false
-                    viewModel.createPlaylist(title, desc, isPublic)
+                    controller.createPlaylist(title, desc, isPublic)
                 },
             )
         }
 
-        // Import Playlist Modal (Spotify / YouTube / SoundCloud / Deezer / Apple Music)
-        LinerModalOverlay(visible = importModalOpen, onDismiss = { importModalOpen = false }) {
+        if (importModalOpen) {
             ImportPlaylistDialog(
                 onDismiss = { importModalOpen = false },
-                onParse = { url -> viewModel.container.catalogService.parseImportPlaylist(url) },
+                onParse = { url -> controller.container.catalogService.parseExternalPlaylist(url) },
                 onCommit = { preview ->
                     importModalOpen = false
-                    scope.launch {
-                        val trackIds = preview.tracks.mapNotNull { it.matchedTrack?.id }
-                        if (trackIds.isEmpty()) {
-                            viewModel.showToast("No matching tracks found to import", isError = true)
-                            return@launch
-                        }
-                        viewModel.createPlaylist(preview.title, preview.description, false) { pl ->
-                            scope.launch {
-                                runCatching {
-                                    viewModel.container.endpoints.addPlaylistTracks(pl.id, trackIds)
-                                    viewModel.refreshLibrary()
-                                    viewModel.showToast("Imported ${trackIds.size} tracks into ${pl.title}")
-                                }
-                            }
-                        }
-                    }
+                    controller.importExternalPlaylist(preview)
                 },
             )
         }
@@ -278,11 +278,12 @@ private fun SmartLibraryTile(
     modifier: Modifier = Modifier,
 ) {
     val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(LinerRadii.xl2))
+            .clip(RoundedCornerShape(LinerRadii.Xl2))
             .background(colors.bgElevated)
-            .border(0.5.dp, colors.borderAlpha14, RoundedCornerShape(LinerRadii.xl2))
+            .border(0.75.dp, colors.borderAlpha14, RoundedCornerShape(LinerRadii.Xl2))
             .clickable(onClick = onClick)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -290,15 +291,25 @@ private fun SmartLibraryTile(
         Box(
             modifier = Modifier
                 .size(28.dp)
-                .clip(RoundedCornerShape(LinerRadii.control))
+                .clip(RoundedCornerShape(LinerRadii.Control))
                 .background(accent.copy(alpha = 0.22f)),
             contentAlignment = Alignment.Center,
         ) {
             Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(accent))
         }
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            LinerText(title, style = LinerTheme.type.label.copy(fontWeight = FontWeight.SemiBold), maxLines = 1)
-            LinerText(subtitle, color = colors.textTertiary, style = LinerTheme.type.caption, maxLines = 1)
+            BasicText(
+                title,
+                style = typo.label.copy(color = colors.textPrimary, fontWeight = FontWeight.SemiBold),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            BasicText(
+                subtitle,
+                style = typo.caption.copy(color = colors.textTertiary),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -313,6 +324,7 @@ fun LibraryEntityRow(
     isCircle: Boolean = false,
 ) {
     val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -324,13 +336,24 @@ fun LibraryEntityRow(
         CoverImage(
             url = coverUrl,
             coverSigner = coverSigner,
-            shape = if (isCircle) CircleShape else RoundedCornerShape(LinerRadii.control),
+            cornerRadius = LinerRadii.Control,
+            circle = isCircle,
             modifier = Modifier.size(50.dp),
         )
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            LinerText(title, style = LinerTheme.type.title, maxLines = 1)
+            BasicText(
+                title,
+                style = typo.title.copy(color = colors.textPrimary),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (subtitle.isNotBlank()) {
-                LinerText(subtitle, color = colors.textTertiary, style = LinerTheme.type.caption, maxLines = 1)
+                BasicText(
+                    subtitle,
+                    style = typo.caption.copy(color = colors.textTertiary),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -338,6 +361,8 @@ fun LibraryEntityRow(
 
 @Composable
 fun EmptyStateMessage(title: String, subtitle: String) {
+    val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -345,145 +370,128 @@ fun EmptyStateMessage(title: String, subtitle: String) {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        LinerText(title, style = LinerTheme.type.title)
-        LinerText(subtitle, color = LinerTheme.colors.textTertiary, style = LinerTheme.type.body)
+        BasicText(title, style = typo.title.copy(color = colors.textPrimary))
+        BasicText(subtitle, style = typo.body.copy(color = colors.textTertiary))
     }
 }
 
 @Composable
-private fun CreatePlaylistDialog(
+fun CreatePlaylistDialog(
     onDismiss: () -> Unit,
     onCreate: (String, String?, Boolean) -> Unit,
 ) {
     val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
     var title by remember { mutableStateOf("") }
     var desc by remember { mutableStateOf("") }
     var isPublic by remember { mutableStateOf(false) }
 
-    Column(
-        modifier = Modifier
-            .padding(20.dp)
-            .widthIn(max = 400.dp)
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(LinerRadii.panel))
-            .background(colors.bgPanel)
-            .border(0.5.dp, colors.borderAlpha14, RoundedCornerShape(LinerRadii.panel))
-            .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        LinerText("Create Playlist", style = LinerTheme.type.heading)
-        LinerTextInput(value = title, onValueChange = { title = it }, placeholder = "Playlist name")
-        LinerTextInput(value = desc, onValueChange = { desc = it }, placeholder = "Description (optional)")
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Column {
-                LinerText("Public playlist", style = LinerTheme.type.label)
-                LinerText("Anyone on Liner can open and copy it", color = colors.textTertiary, style = LinerTheme.type.caption)
-            }
-            LinerToggleSwitch(checked = isPublic, onCheckedChange = { isPublic = it })
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            LinerButton(onClick = onDismiss, variant = LinerButtonVariant.SECONDARY, modifier = Modifier.weight(1f)) {
-                LinerText("Cancel")
-            }
-            LinerButton(
-                onClick = { onCreate(title, desc.takeIf { it.isNotBlank() }, isPublic) },
-                enabled = title.trim().isNotEmpty(),
-                modifier = Modifier.weight(1f),
+    LinerDialog(onDismiss = onDismiss, title = "Create Playlist") {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            LinerTextInput(value = title, onValueChange = { title = it }, placeholder = "Playlist name")
+            LinerTextInput(value = desc, onValueChange = { desc = it }, placeholder = "Description (optional)")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                LinerText("Create", color = colors.btnPrimaryText, style = LinerTheme.type.label.copy(fontWeight = FontWeight.SemiBold))
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    BasicText("Public playlist", style = typo.label.copy(color = colors.textPrimary))
+                    BasicText("Anyone on Liner can open and copy it", style = typo.caption.copy(color = colors.textTertiary))
+                }
+                LinerToggleSwitch(checked = isPublic, onCheckedChange = { isPublic = it })
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                LinerButton(onClick = onDismiss, variant = LinerButtonVariant.SECONDARY, modifier = Modifier.weight(1f)) {
+                    BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary))
+                }
+                LinerButton(
+                    onClick = { onCreate(title, desc.takeIf { it.isNotBlank() }, isPublic) },
+                    enabled = title.trim().isNotEmpty(),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    BasicText("Create", style = typo.label.copy(color = colors.btnPrimaryText, fontWeight = FontWeight.SemiBold))
+                }
             }
         }
     }
 }
 
 @Composable
-private fun ImportPlaylistDialog(
+fun ImportPlaylistDialog(
     onDismiss: () -> Unit,
     onParse: suspend (String) -> ImportedPlaylistPreview,
     onCommit: (ImportedPlaylistPreview) -> Unit,
 ) {
     val colors = LinerTheme.colors
+    val typo = LinerTheme.typography
     val scope = rememberCoroutineScope()
     var url by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var preview by remember { mutableStateOf<ImportedPlaylistPreview?>(null) }
 
-    Column(
-        modifier = Modifier
-            .padding(20.dp)
-            .widthIn(max = 420.dp)
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(LinerRadii.panel))
-            .background(colors.bgPanel)
-            .border(0.5.dp, colors.borderAlpha14, RoundedCornerShape(LinerRadii.panel))
-            .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        LinerText("Import Playlist", style = LinerTheme.type.heading)
-        LinerText(
-            "Paste a YouTube, SoundCloud, Spotify, Deezer, or Apple Music playlist URL.",
-            color = colors.textSecondary,
-            style = LinerTheme.type.caption,
-        )
-        LinerTextInput(value = url, onValueChange = { url = it; error = null }, placeholder = "https://...")
+    LinerDialog(onDismiss = onDismiss, title = "Import Playlist") {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            BasicText(
+                "Paste a YouTube, SoundCloud, Spotify, Deezer, or Apple Music playlist URL.",
+                style = typo.caption.copy(color = colors.textSecondary),
+            )
+            LinerTextInput(value = url, onValueChange = { url = it; error = null }, placeholder = "https://...")
 
-        error?.let { LinerText(it, color = colors.accentPrimary, style = LinerTheme.type.caption) }
-
-        preview?.let { pv ->
-            val matched = pv.tracks.count { it.matchedTrack != null }
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(LinerRadii.item))
-                    .background(colors.fill)
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                LinerText(pv.title, style = LinerTheme.type.title)
-                LinerText(
-                    "${pv.source.label} • $matched / ${pv.tracks.size} tracks matched",
-                    color = colors.accentBrandText,
-                    style = LinerTheme.type.caption,
-                )
+            error?.let {
+                BasicText(it, style = typo.caption.copy(color = colors.accentPrimary))
             }
-        }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            LinerButton(onClick = onDismiss, variant = LinerButtonVariant.SECONDARY, modifier = Modifier.weight(1f)) {
-                LinerText("Cancel")
-            }
-            if (preview == null) {
-                LinerButton(
-                    onClick = {
-                        loading = true
-                        error = null
-                        scope.launch {
-                            runCatching { onParse(url.trim()) }
-                                .onSuccess { preview = it }
-                                .onFailure { error = it.message ?: "Failed to parse link" }
-                            loading = false
-                        }
-                    },
-                    enabled = url.trim().startsWith("http") && !loading,
-                    modifier = Modifier.weight(1f),
+            preview?.let { pv ->
+                val matched = pv.tracks.count { it.matchedTrack != null }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(LinerRadii.Item))
+                        .background(colors.fill)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    LinerText(
-                        if (loading) "Analyzing..." else "Analyze",
-                        color = colors.btnPrimaryText,
-                        style = LinerTheme.type.label.copy(fontWeight = FontWeight.SemiBold),
+                    BasicText(pv.title, style = typo.title.copy(color = colors.textPrimary))
+                    BasicText(
+                        "${pv.source.label} • $matched / ${pv.tracks.size} tracks matched",
+                        style = typo.caption.copy(color = colors.accentBrandText),
                     )
                 }
-            } else {
-                LinerButton(
-                    onClick = { onCommit(preview!!) },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    LinerText("Import Tracks", color = colors.btnPrimaryText, style = LinerTheme.type.label.copy(fontWeight = FontWeight.SemiBold))
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                LinerButton(onClick = onDismiss, variant = LinerButtonVariant.SECONDARY, modifier = Modifier.weight(1f)) {
+                    BasicText("Cancel", style = typo.label.copy(color = colors.textPrimary))
+                }
+                if (preview == null) {
+                    LinerButton(
+                        onClick = {
+                            loading = true
+                            error = null
+                            scope.launch {
+                                runCatching { onParse(url.trim()) }
+                                    .onSuccess { preview = it }
+                                    .onFailure { error = it.message ?: "Failed to parse link" }
+                                loading = false
+                            }
+                        },
+                        enabled = url.trim().startsWith("http") && !loading,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        BasicText(
+                            if (loading) "Analyzing..." else "Analyze",
+                            style = typo.label.copy(color = colors.btnPrimaryText, fontWeight = FontWeight.SemiBold),
+                        )
+                    }
+                } else {
+                    LinerButton(
+                        onClick = { onCommit(preview!!) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        BasicText("Import Tracks", style = typo.label.copy(color = colors.btnPrimaryText, fontWeight = FontWeight.SemiBold))
+                    }
                 }
             }
         }

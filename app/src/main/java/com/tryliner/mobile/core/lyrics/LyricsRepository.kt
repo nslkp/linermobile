@@ -213,6 +213,9 @@ class LyricsRepository(
                 effectiveParsed = effective,
             )
         }
+        cur.trackId?.let { tid ->
+            scope.launch { db.lyricsDao().updatePreferredProvider(tid, provider) }
+        }
     }
 
     fun adjustOffsetMs(deltaMs: Long) {
@@ -242,14 +245,18 @@ class LyricsRepository(
     }
 
     suspend fun reportCurrentLyrics(track: Track, reason: String, note: String?): Boolean {
+        val cur = _state.value
+        val selectedCandidate = cur.candidates.firstOrNull { it.provider == cur.selectedProvider }
         return runCatching {
             endpoints.reportLyrics(
                 trackId = track.id,
                 title = track.title,
                 artist = track.artistLine,
                 durationMs = track.durationMs,
-                reason = reason,
-                provider = _state.value.selectedProvider,
+                reasons = listOf(reason),
+                provider = cur.selectedProvider,
+                syncLevel = selectedCandidate?.syncLevel,
+                offsetMs = cur.offsetMs.takeIf { it != 0L },
                 note = note,
             )
             true

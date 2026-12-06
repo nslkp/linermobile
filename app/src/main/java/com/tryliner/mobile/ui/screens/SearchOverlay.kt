@@ -13,20 +13,20 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import com.tryliner.mobile.AppRoute
+import com.tryliner.mobile.LinerAppController
 import com.tryliner.mobile.core.model.SearchFilter
 import com.tryliner.mobile.core.model.SearchResultItem
-import com.tryliner.mobile.ui.AppRoute
-import com.tryliner.mobile.ui.LinerViewModel
 import com.tryliner.mobile.ui.components.*
-import com.tryliner.mobile.ui.icons.LinerIcons
+import com.tryliner.mobile.ui.icons.LinerIcon
+import com.tryliner.mobile.ui.icons.LinerVectorIcon
 import com.tryliner.mobile.ui.theme.LinerRadii
 import com.tryliner.mobile.ui.theme.LinerTheme
 
@@ -34,16 +34,17 @@ import com.tryliner.mobile.ui.theme.LinerTheme
  * 1:1 port of Liner Desktop's spring-animated Search Island (`AppFrame.tsx` + `SearchResultsList.tsx`).
  */
 @Composable
-fun SearchOverlay(viewModel: LinerViewModel) {
+fun SearchOverlay(controller: LinerAppController) {
     val colors = LinerTheme.colors
-    val search by viewModel.searchState.collectAsState()
-    val history by viewModel.searchHistory.collectAsState()
-    val player by viewModel.playerState.collectAsState()
-    val likedIds by viewModel.likedIds.collectAsState()
+    val typo = LinerTheme.typography
+    val search by controller.search.collectAsState()
+    val player by controller.playerEngine.state.collectAsState()
+    val likedIds by controller.likedTrackIds.collectAsState()
 
     AnimatedVisibility(
         visible = search.open,
-        enter = fadeIn(spring(stiffness = 520f, dampingRatio = 0.9f)) + scaleIn(initialScale = 0.96f, animationSpec = spring(stiffness = 520f, dampingRatio = 0.9f)),
+        enter = fadeIn(spring(stiffness = 520f, dampingRatio = 0.9f)) +
+            scaleIn(initialScale = 0.96f, animationSpec = spring(stiffness = 520f, dampingRatio = 0.9f)),
         exit = fadeOut() + scaleOut(targetScale = 0.97f),
     ) {
         Box(
@@ -67,30 +68,49 @@ fun SearchOverlay(viewModel: LinerViewModel) {
                 ) {
                     LinerTextInput(
                         value = search.query,
-                        onValueChange = { viewModel.updateSearchQuery(it) },
+                        onValueChange = { controller.updateSearchQuery(it) },
                         placeholder = "Search songs, artists, albums, users...",
-                        leading = { LinerIcons.Search(tint = colors.textSecondary, size = 18.dp) },
+                        leading = { LinerVectorIcon(LinerIcon.SEARCH, tint = colors.textSecondary, size = 18.dp) },
                         trailing = {
                             if (search.query.isNotEmpty()) {
-                                LinerIconButton(onClick = { viewModel.updateSearchQuery("") }, size = 26.dp) {
-                                    LinerIcons.Close(tint = colors.textTertiary, size = 14.dp)
-                                }
+                                LinerIconButton(
+                                    icon = LinerIcon.CLOSE,
+                                    onClick = { controller.updateSearchQuery("") },
+                                    tint = colors.textTertiary,
+                                    size = 26.dp,
+                                    iconSize = 14.dp,
+                                )
                             }
                         },
                         modifier = Modifier.weight(1f),
                     )
-                    LinerIconButton(onClick = { viewModel.closeSearch() }, background = colors.fill, size = 40.dp) {
-                        LinerIcons.Close(tint = colors.textPrimary, size = 18.dp)
-                    }
+                    LinerIconButton(
+                        icon = LinerIcon.CLOSE,
+                        onClick = { controller.closeSearch() },
+                        tint = colors.textPrimary,
+                        containerColor = colors.fill,
+                        size = 42.dp,
+                        iconSize = 18.dp,
+                    )
                 }
 
                 // Filter Pills
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     item {
                         LinerPillTabs(
-                            labels = listOf("All", "Songs", "Artists", "Albums", "Playlists", "Users"),
-                            selectedIndex = SearchFilter.entries.indexOf(search.filter),
-                            onSelect = { viewModel.updateSearchFilter(SearchFilter.entries[it]) },
+                            items = SearchFilter.entries,
+                            selected = search.filter,
+                            labelOf = {
+                                when (it) {
+                                    SearchFilter.ALL -> "All"
+                                    SearchFilter.TRACKS -> "Songs"
+                                    SearchFilter.ARTISTS -> "Artists"
+                                    SearchFilter.ALBUMS -> "Albums"
+                                    SearchFilter.PLAYLISTS -> "Playlists"
+                                    SearchFilter.USERS -> "Users"
+                                }
+                            },
+                            onSelect = { controller.updateSearchFilter(it) },
                         )
                     }
                 }
@@ -100,14 +120,14 @@ fun SearchOverlay(viewModel: LinerViewModel) {
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(LinerRadii.xl2))
+                        .clip(RoundedCornerShape(LinerRadii.Xl2))
                         .background(colors.bgPanel)
-                        .border(0.5.dp, colors.borderAlpha14, RoundedCornerShape(LinerRadii.xl2)),
+                        .border(0.75.dp, colors.borderAlpha14, RoundedCornerShape(LinerRadii.Xl2)),
                 ) {
                     when {
                         search.query.isBlank() -> {
                             LazyColumn(contentPadding = PaddingValues(12.dp)) {
-                                if (history.isEmpty()) {
+                                if (search.history.isEmpty()) {
                                     item {
                                         EmptyStateMessage(
                                             "Search YouTube Music, SoundCloud & Liner",
@@ -123,33 +143,47 @@ fun SearchOverlay(viewModel: LinerViewModel) {
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                         ) {
-                                            LinerText("Recent searches", color = colors.textSecondary, style = LinerTheme.type.caption)
-                                            LinerText(
+                                            BasicText("Recent searches", style = typo.caption.copy(color = colors.textSecondary))
+                                            BasicText(
                                                 "Clear",
-                                                color = colors.accentBrandText,
-                                                style = LinerTheme.type.caption,
-                                                modifier = Modifier.clickable { viewModel.clearSearchHistory() },
+                                                style = typo.caption.copy(color = colors.accentBrandText),
+                                                modifier = Modifier.clickable { controller.clearSearchHistory() },
                                             )
                                         }
                                     }
-                                    items(history, key = { "hist_${it.id}_${it.type}" }) { h ->
-                                        LibraryEntityRow(
-                                            title = h.title,
-                                            subtitle = "${h.type.replaceFirstChar { it.uppercase() }} • ${h.subtitle}",
-                                            coverUrl = h.coverUrl,
-                                            coverSigner = viewModel.container.coverSigner,
-                                            isCircle = h.type == "artist" || h.type == "profile",
-                                            onClick = {
-                                                when (h.type) {
-                                                    "artist" -> viewModel.navigate(AppRoute.ArtistRoute(h.id, h.title))
-                                                    "album" -> viewModel.navigate(AppRoute.AlbumRoute(h.id, h.title))
-                                                    "playlist" -> viewModel.navigate(AppRoute.CatalogPlaylistRoute(h.id, h.title))
-                                                    "user_playlist" -> viewModel.navigate(AppRoute.UserPlaylistRoute(h.id, h.title))
-                                                    "profile" -> viewModel.navigate(AppRoute.ProfileRoute(h.id))
-                                                    else -> viewModel.updateSearchQuery(h.title)
-                                                }
-                                            },
-                                        )
+                                    items(search.history, key = { "hist_${it.id}_${it.type}" }) { h ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Box(modifier = Modifier.weight(1f)) {
+                                                LibraryEntityRow(
+                                                    title = h.title,
+                                                    subtitle = "${h.type.replaceFirstChar { it.uppercase() }} • ${h.subtitle}",
+                                                    coverUrl = h.coverUrl,
+                                                    coverSigner = controller.container.coverSigner,
+                                                    isCircle = h.type == "artist" || h.type == "profile",
+                                                    onClick = {
+                                                        when (h.type) {
+                                                            "artist" -> controller.navigate(AppRoute.ArtistDetail(h.id, h.title, h.coverUrl))
+                                                            "album" -> controller.navigate(AppRoute.Album(h.id))
+                                                            "playlist" -> controller.navigate(AppRoute.CatalogPlaylist(h.id))
+                                                            "user_playlist" -> controller.navigate(AppRoute.UserPlaylistDetail(h.id))
+                                                            "profile" -> controller.navigate(AppRoute.Profile(h.id))
+                                                            else -> controller.updateSearchQuery(h.title)
+                                                        }
+                                                    },
+                                                )
+                                            }
+                                            LinerIconButton(
+                                                icon = LinerIcon.CLOSE,
+                                                onClick = { controller.removeSearchHistoryItem(h.id) },
+                                                tint = colors.textTertiary,
+                                                size = 32.dp,
+                                                iconSize = 14.dp,
+                                                modifier = Modifier.padding(end = 8.dp),
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -171,54 +205,55 @@ fun SearchOverlay(viewModel: LinerViewModel) {
                                     when (item) {
                                         is SearchResultItem.TrackHit -> TrackRow(
                                             track = item.track,
-                                            isPlaying = player.currentTrack?.id == item.track.id,
+                                            isPlaying = player.isPlaying,
+                                            isCurrent = player.currentTrack?.id == item.track.id,
                                             isLiked = item.track.id in likedIds,
-                                            coverSigner = viewModel.container.coverSigner,
+                                            coverSigner = controller.container.coverSigner,
                                             onClick = {
-                                                viewModel.recordSearchHistory(item)
+                                                controller.recordSearchSelection(item)
                                                 val allTracks = search.results.filterIsInstance<SearchResultItem.TrackHit>().map { it.track }
-                                                viewModel.container.playerEngine.playTrack(
+                                                controller.playerEngine.playTrack(
                                                     track = item.track,
                                                     queue = allTracks.ifEmpty { listOf(item.track) },
-                                                    contextName = "search:${search.query}",
+                                                    contextLabel = "search:${search.query}",
                                                 )
                                             },
-                                            onToggleLike = { viewModel.toggleTrackLike(item.track) },
-                                            onMoreClick = { viewModel.openTrackMenu(item.track) },
+                                            onLikeClick = { controller.toggleLike(item.track) },
+                                            onMoreClick = { controller.openTrackMenu(item.track) },
                                             modifier = Modifier.padding(horizontal = 6.dp),
                                         )
                                         is SearchResultItem.ArtistHit -> LibraryEntityRow(
                                             title = item.name,
                                             subtitle = item.subtitle ?: "Artist",
                                             coverUrl = item.cover?.url,
-                                            coverSigner = viewModel.container.coverSigner,
+                                            coverSigner = controller.container.coverSigner,
                                             isCircle = true,
                                             onClick = {
-                                                viewModel.recordSearchHistory(item)
-                                                viewModel.navigate(AppRoute.ArtistRoute(item.id, item.name))
+                                                controller.recordSearchSelection(item)
+                                                controller.navigate(AppRoute.ArtistDetail(item.id, item.name, item.cover?.url))
                                             },
                                         )
                                         is SearchResultItem.AlbumHit -> LibraryEntityRow(
                                             title = item.title,
                                             subtitle = "Album • ${item.artists.joinToString(", ") { it.name }}",
                                             coverUrl = item.cover?.url,
-                                            coverSigner = viewModel.container.coverSigner,
+                                            coverSigner = controller.container.coverSigner,
                                             onClick = {
-                                                viewModel.recordSearchHistory(item)
-                                                viewModel.navigate(AppRoute.AlbumRoute(item.id, item.title))
+                                                controller.recordSearchSelection(item)
+                                                controller.navigate(AppRoute.Album(item.id))
                                             },
                                         )
                                         is SearchResultItem.PlaylistHit -> LibraryEntityRow(
                                             title = item.title,
                                             subtitle = "Playlist • ${item.author ?: "Liner"}",
                                             coverUrl = item.cover?.url,
-                                            coverSigner = viewModel.container.coverSigner,
+                                            coverSigner = controller.container.coverSigner,
                                             onClick = {
-                                                viewModel.recordSearchHistory(item)
+                                                controller.recordSearchSelection(item)
                                                 if (item.isUserPlaylist) {
-                                                    viewModel.navigate(AppRoute.UserPlaylistRoute(item.id, item.title))
+                                                    controller.navigate(AppRoute.UserPlaylistDetail(item.id))
                                                 } else {
-                                                    viewModel.navigate(AppRoute.CatalogPlaylistRoute(item.id, item.title))
+                                                    controller.navigate(AppRoute.CatalogPlaylist(item.id))
                                                 }
                                             },
                                         )
@@ -226,11 +261,11 @@ fun SearchOverlay(viewModel: LinerViewModel) {
                                             title = item.profile.displayName ?: item.profile.username ?: "User",
                                             subtitle = item.profile.username?.let { "@$it" } ?: "Profile",
                                             coverUrl = item.profile.avatarUrl,
-                                            coverSigner = viewModel.container.coverSigner,
+                                            coverSigner = controller.container.coverSigner,
                                             isCircle = true,
                                             onClick = {
-                                                viewModel.recordSearchHistory(item)
-                                                viewModel.navigate(AppRoute.ProfileRoute(item.profile.username ?: item.profile.id))
+                                                controller.recordSearchSelection(item)
+                                                controller.navigate(AppRoute.Profile(item.profile.username ?: item.profile.id))
                                             },
                                         )
                                     }
