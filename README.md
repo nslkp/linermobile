@@ -33,3 +33,7 @@ This is an independent, unofficial client and is not affiliated with, endorsed, 
 ## License
 
 Distributed under the MIT License. See `LICENSE` for more information.
+
+
+TODO in the next version : 
+background playing
