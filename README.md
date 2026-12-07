@@ -1,6 +1,6 @@
 # Liner for Android
 
-An unofficial, native Android client for **Liner** built from the ground up in Kotlin. Designed for high-fidelity audio playback, authentic album artwork, and real-time synchronized lyrics with a completely bespoke user interface.
+An unofficial, native Android client for **Liner** built from the ground up in Kotlin, based on the desktop app. Designed for high-fidelity audio playback, authentic album artwork, and real-time synchronized lyrics with a completely bespoke user interface.
 
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.0+-7F52FF?style=flat-square&logo=kotlin&logoColor=white)
 ![Android](https://img.shields.io/badge/Android-API_26+-3DDC84?style=flat-square&logo=android&logoColor=white)
@@ -25,40 +25,6 @@ An unofficial, native Android client for **Liner** built from the ground up in K
 - **Concurrency:** Kotlin Coroutines & StateFlow
 - **Networking:** OkHttp & Retrofit / Ktor
 
-## Getting Started
-
-### Prerequisites
-
-- Android Studio Ladybug (or newer)
-- JDK 21+
-- Android SDK 26+ (Android 8.0 Oreo minimum)
-
-### Installation
-
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/nslkp/liner-android.git
-   cd liner-android
-   ```
-
-2. Open the project in Android Studio and let Gradle sync the dependencies.
-
-3. Build and run on your device or emulator:
-   ```bash
-   ./gradlew assembleDebug
-   ```
-
-## Project Structure
-
-```text
-app/
-├── src/main/java/com/nslkp/liner/
-│   ├── audio/          # Media3 service, ExoPlayer wrapper, and audio focus
-│   ├── data/           # API client, repositories, and local Room cache
-│   ├── domain/         # Core models (Track, Album, Lyrics, Playlist)
-│   └── ui/             # Custom design system, shaders, and screen composables
-└── build.gradle.kts
-```
 
 ## Disclaimer
 
